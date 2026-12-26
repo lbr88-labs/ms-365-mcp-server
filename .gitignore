@@ -164,3 +164,5 @@ CLAUDE.md
 
 # Finder metadata files
 .DS_Store
+
+.guard-test-*/

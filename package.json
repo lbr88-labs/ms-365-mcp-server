@@ -1,7 +1,7 @@
 {
   "name": "@lbr88-labs/ms-365-mcp-server",
   "mcpName": "io.github.lbr88-labs/ms-365-mcp-server",
-  "version": "0.208.0-lbr88.1",
+  "version": "0.208.0-lbr88.2",
   "description": " A Model Context Protocol (MCP) server for interacting with Microsoft 365 and Office services through the Graph API",
   "type": "module",
   "main": "dist/index.js",
@@ -22,7 +22,8 @@
     "typecheck": "tsc --noEmit",
     "verify": "npm run generate && npm run lint && npm run format:check && npm run typecheck && npm run build && npm run test",
     "inspector": "npx @modelcontextprotocol/inspector tsx src/index.ts",
-    "test:guard": "node --test guard/policy.test.mjs && node guard/smoke.mjs"
+    "test:guard": "node --test guard/*.test.mjs guard/reader/pi.test.mjs && node guard/smoke.mjs",
+    "pretest:guard": "test -d guard/reader/node_modules/@earendil-works/pi-ai || npm ci --prefix guard/reader --ignore-scripts --no-audit --no-fund"
   },
   "keywords": [
     "microsoft",

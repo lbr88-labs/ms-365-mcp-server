@@ -79,7 +79,7 @@ test('stdio guard, real sandbox, synthetic upstream and independent approvals', 
     await client.connect(
       new StdioClientTransport({
         command: process.execPath,
-        args: [join(root, 'guard/server.mjs')],
+        args: [join(root, 'guard/legacy.mjs')],
         cwd: root,
         env: { HOME: root, GUARD_CLASSIFIER_PYTHON: python, ...extra },
         stderr: 'ignore',

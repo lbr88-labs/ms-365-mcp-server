@@ -10,29 +10,68 @@ try {
       command: process.execPath,
       args: [fileURLToPath(new URL('./server.mjs', import.meta.url))],
       env: { ...process.env },
-      stderr: 'inherit',
+      stderr: 'ignore',
     })
   );
-  const expected = JSON.parse(
-    readFileSync(new URL('../package.json', import.meta.url), 'utf8')
-  ).version;
-  assert.equal(client.getServerVersion()?.version, expected);
-  console.log('Verified version', expected);
-  assert.deepEqual(
-    (await client.listTools()).tools.map((t) => t.name),
-    ['inbox-triage']
-  );
-  console.log('Only inbox-triage advertised');
+  const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version;
+  assert.equal(client.getServerVersion()?.version, version);
+  const { tools } = await client.listTools();
+  const names = tools.map((t) => t.name);
+  for (const name of [
+    'list-mail-folders',
+    'list-mail-child-folders',
+    'list-mail-messages',
+    'list-mail-folder-messages',
+    'list-mail-folder-messages-delta',
+    'get-mail-message',
+    'read-mail-text',
+    'list-calendars',
+    'list-outlook-contacts',
+    'list-drives',
+  ])
+    assert.ok(names.includes(name), name);
+  assert.ok(tools.every((t) => t.annotations?.readOnlyHint));
+  for (const name of [
+    'send-mail',
+    'get-mail-message-mime',
+    'get-mail-attachment-content',
+    'download-bytes',
+    'get-download-url',
+  ]) {
+    const r = await client.callTool({ name, arguments: {} });
+    assert.ok(r.isError);
+  }
+  console.log('Verified', version, names.length, 'read operations and blocked raw paths');
   if (process.argv.includes('--live')) {
-    const r = await client.callTool({ name: 'inbox-triage', arguments: {} });
-    if (r.isError) throw Error('Inbox unavailable');
-    const data = JSON.parse(r.content[0].text);
-    assert.ok(
-      data.items.every(
-        (item) => Object.keys(item).sort().join(',') === 'hasAttachments,id,receivedDateTime'
-      )
+    const call = async (name, args) => {
+      const r = await client.callTool({ name, arguments: args });
+      if (r.isError) throw Error('Live metadata unavailable: ' + name);
+      return JSON.parse(r.content[0].text);
+    };
+    const folders = await call('list-mail-folders', { top: 100 });
+    assert.ok(folders.value.length);
+    const target = process.env.GUARD_SMOKE_FOLDER;
+    const custom = folders.value.find((f) =>
+      target ? f.displayName?.toLowerCase() === target.toLowerCase() : f.totalItemCount > 0
     );
-    console.log('Metadata rows:', data.items.length);
+    assert.ok(custom);
+    for (const mailFolderId of ['inbox', 'junkemail', custom.id]) {
+      const rows = await call('list-mail-folder-messages', {
+        mailFolderId,
+        top: 2,
+        orderby: 'receivedDateTime desc',
+      });
+      assert.ok(
+        Array.isArray(rows.value) &&
+          rows.value.every((m) => m.id && !m.body && !m.subject && !m.bodyPreview)
+      );
+      if (mailFolderId === 'junkemail' && rows.value.length) {
+        assert.ok(rows.value[0].warning);
+        const one = await call('get-mail-message', { messageId: rows.value[0].id });
+        assert.ok(one.warning && one.withheld && !one.summary);
+      }
+    }
+    console.log('Verified live folder, Inbox, Junk and custom metadata');
   }
 } finally {
   await client.close();
