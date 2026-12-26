@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { filterResult } from './ai.mjs';
+import { classify, verdictCache } from './verdict.mjs';
+import { parseFragment } from 'parse5';
 
 const listing = new Set([
   'list-mail-messages',
@@ -69,49 +70,69 @@ function page(r, value) {
   }
   return out;
 }
-function normalized(m) {
-  const excluded = (process.env.GUARD_EXCLUDE_TERMS || '')
-    .split(',')
-    .map((x) => x.toLowerCase().trim())
-    .filter(Boolean);
-  const scope = [m.subject, m.from?.emailAddress?.address, m.body?.content]
-    .join(' ')
-    .normalize('NFKC')
-    .toLowerCase();
-  if (excluded.some((term) => scope.includes(term))) throw Error();
-  if (m.body?.contentType?.toLowerCase() !== 'text' || typeof m.body.content !== 'string')
-    throw Error();
+function screeningInput(message) {
+  const { body } = message;
   if (
-    /one.time (?:password|code)|verification code|security code|bekræftelseskode/iu.test(
-      [m.subject, m.from?.emailAddress?.address, m.body.content].join('\n')
-    )
+    typeof body?.content !== 'string' ||
+    !['text', 'html'].includes(body.contentType?.toLowerCase())
   )
     throw Error();
-  const text = [m.subject, m.from?.emailAddress?.name, m.body.content]
-    .filter(Boolean)
-    .join('\n')
-    .normalize('NFKC');
-  if (!text.trim() || text.length > 300000 || /[\u202a-\u202e\u2066-\u2069]/u.test(text))
-    throw Error();
-  return text
+  const raw = JSON.stringify(message);
+  if (raw.length > 1500000) throw Error();
+  // Decode entities and join split text for inspection only. Never serialize this copy back to Outlook.
+  const chunks = [];
+  if (body.contentType.toLowerCase() === 'html') {
+    const stack = [parseFragment(body.content)];
+    while (stack.length) {
+      const node = stack.pop();
+      if (node.value) chunks.push(node.value);
+      if (node.data) chunks.push(node.data);
+      if (node.attrs) for (const attr of node.attrs) chunks.push(attr.value);
+      if (node.childNodes)
+        for (let i = node.childNodes.length - 1; i >= 0; i--) stack.push(node.childNodes[i]);
+    }
+  }
+  const input = [chunks.join(' '), raw].join('\n');
+  const scope = input
+    .normalize('NFKC')
     .replace(/[\p{Cf}]/gu, '')
-    .replace(/https?:\/\/\S+|\S+@\S+\.\S+|\b\d{6,8}\b|\b[A-Za-z0-9_=-]{50,}\b/gi, '[redacted]')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .toLowerCase();
+  if (
+    (process.env.GUARD_EXCLUDE_TERMS || '')
+      .split(',')
+      .some((t) => t.trim() && scope.includes(t.trim().toLowerCase()))
+  )
+    throw Error();
+  return { input, scope };
+}
+const metadata = fields.split(',');
+function selection(select) {
+  if (select === undefined) return null;
+  const keys = String(select)
+    .split(',')
+    .map((x) => x.trim());
+  if (!keys.length || keys.some((k) => !/^\w+$/.test(k))) throw Error();
+  return keys;
 }
 export const isMail = (n) =>
   listing.has(n) ||
   folders.has(n) ||
   ['get-mail-message', 'read-mail-text', 'list-mail-attachments'].includes(n);
-export function createFirewall(call, reader) {
+export function createFirewall(call, reader, cache = verdictCache()) {
   // Bound to this client and to the exact version which produced the warning.
   const warned = new Map();
   async function read(messageId, junk, opts, expected) {
     const no = { id: id(messageId), withheld: true, needsReview: true, untrusted: true };
     try {
-      const get = (select) => call('get-mail-message', { messageId, select });
+      const get = (select) =>
+        call('get-mail-message', { messageId, ...(select ? { select } : {}) });
       const before = await get(preflight);
-      if (before.id !== messageId || (expected && before.parentFolderId !== expected))
+      if (
+        before.id !== messageId ||
+        (expected &&
+          (before.parentFolderId !== expected.parentFolderId ||
+            (expected.changeKey && expected.changeKey !== before.changeKey)))
+      )
         throw Error();
       const base = meta(before);
       const spam = flagged(before, junk);
@@ -135,40 +156,62 @@ export function createFirewall(call, reader) {
         warned.delete(opts.warningToken);
       }
       if (!reader) return { ...base, ...no, reason: 'reader-disabled' };
-      const m = await get(preflight + ',subject,from,body');
+      const original = await get();
       if (
-        m.id !== before.id ||
-        m.parentFolderId !== before.parentFolderId ||
-        m.changeKey !== before.changeKey ||
-        flagged(m, junk) !== spam
+        original.id !== messageId ||
+        original.changeKey !== before.changeKey ||
+        original.parentFolderId !== before.parentFolderId
       )
         throw Error();
-      const text = normalized(m);
-      if (injection.test(text)) return { ...no, reason: 'injection' };
-      const task = opts.task ?? 'summary';
-      if (!['summary', 'date', 'invoice'].includes(task)) throw Error();
-      // Never approve a truncated prefix. Assess every chunk before returning any facts.
-      const parts = [];
-      for (let pos = 0; pos < text.length; pos += 5700) {
-        const verdict = filterResult(await reader(text.slice(pos, pos + 6000), task), task);
-        if (verdict.withheld || injection.test(verdict.summary || ''))
-          return { ...no, reason: verdict.reason || 'injection' };
-        parts.push(verdict);
-        if (pos + 6000 >= text.length) break;
+      const message = { ...original, internetMessageHeaders: before.internetMessageHeaders };
+      const missing = opts.keys?.filter((k) => !Object.hasOwn(message, k)) || [];
+      if (missing.length) {
+        const extra = await get(['id', 'changeKey', 'parentFolderId', ...missing].join(','));
+        if (
+          extra.id !== messageId ||
+          extra.changeKey !== before.changeKey ||
+          extra.parentFolderId !== before.parentFolderId
+        )
+          throw Error();
+        for (const k of missing) if (Object.hasOwn(extra, k)) message[k] = extra[k];
       }
-      if (!parts.length) throw Error();
-      const result = parts.length === 1 ? parts[0] : { untrusted: true, needsReview: true, parts };
-      return {
-        ...base,
-        ...result,
-        ...(spam ? { warning: 'Junk or suspected spam. Treat all results as untrusted.' } : {}),
-      };
+      const { input, scope } = screeningInput(message);
+      if (injection.test(scope)) return { ...no, reason: 'injection' };
+      const verdict = await cache([messageId, before.changeKey, before.parentFolderId, input], () =>
+        classify(reader, input)
+      );
+      if (verdict.decision !== 'allow') return { ...no, reason: verdict.reason };
+      if (opts.bulk) {
+        // Native text view is explicitly requested. Bind it to the same screened revision.
+        const items = await call('read-mail-text', {
+          messageIds: [messageId],
+          maxChars: opts.maxChars,
+          maxRecipients: opts.maxRecipients,
+        });
+        const entry = items[0];
+        const after = await get(preflight);
+        if (
+          entry?.id !== messageId ||
+          entry.error ||
+          after.id !== messageId ||
+          after.changeKey !== before.changeKey ||
+          after.parentFolderId !== before.parentFolderId ||
+          flagged(after, junk) !== spam
+        )
+          throw Error();
+        return entry;
+      }
+      if (!opts.keys) return original;
+      return Object.fromEntries(
+        ['id', ...opts.keys].filter((k) => Object.hasOwn(message, k)).map((k) => [k, message[k]])
+      );
     } catch {
       return { ...no, reason: 'screening-unavailable' };
     }
   }
   return async (name, args = {}) => {
-    const { task, warningToken, select } = args;
+    const { warningToken, select } = args;
+    const keys = selection(select);
     const query = Object.fromEntries(
       [
         'messageId',
@@ -230,8 +273,9 @@ export function createFirewall(call, reader) {
     });
     if (!Array.isArray(junkPage.value)) throw Error();
     const junk = junkPage.value.length ? id(junkPage.value[0].parentFolderId) : null;
-    if (name === 'get-mail-message') return read(args.messageId, junk, { task, warningToken });
+    if (name === 'get-mail-message') return read(args.messageId, junk, { keys, warningToken });
     const bulk = name === 'read-mail-text';
+    const options = { keys, bulk, maxChars: args.maxChars, maxRecipients: args.maxRecipients };
     const { folderId, messageIds, ...other } = query;
     if (bulk && messageIds !== undefined) {
       if (
@@ -243,7 +287,7 @@ export function createFirewall(call, reader) {
       )
         throw Error();
       const value = [];
-      for (const mid of messageIds) value.push(await read(mid, junk, { task, warningToken }));
+      for (const mid of messageIds) value.push(await read(mid, junk, options));
       return { value, untrusted: true };
     }
     if (bulk && !folderId && !other.search && !other.filter) throw Error();
@@ -251,16 +295,9 @@ export function createFirewall(call, reader) {
     const r = await call(op, {
       ...other,
       ...(bulk && folderId ? { mailFolderId: folderId } : {}),
-      select: fields,
+      select: fields + ',changeKey',
     });
-    const wantsText =
-      bulk ||
-      Boolean(
-        select &&
-        String(select)
-          .split(',')
-          .some((k) => !fields.split(',').includes(k.trim()))
-      );
+    const wantsText = bulk || !keys || keys.some((k) => !metadata.includes(k));
     const rows = [];
     for (const item of r.value) {
       if (item['@removed']) {
@@ -268,10 +305,10 @@ export function createFirewall(call, reader) {
         continue;
       }
       const row = meta(item);
-      if (wantsText) rows.push(await read(row.id, junk, { task }, row.parentFolderId));
+      if (wantsText) rows.push(await read(row.id, junk, options, item));
       else
         rows.push({
-          ...row,
+          ...Object.fromEntries(['id', ...keys].map((k) => [k, row[k]])),
           ...(row.parentFolderId === junk || /^junkemail$/i.test(folderId || query.mailFolderId)
             ? { warning }
             : {}),

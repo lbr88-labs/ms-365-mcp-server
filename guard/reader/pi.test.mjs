@@ -4,29 +4,20 @@ import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { appName, client, screen } from './provider.mjs';
-import { filterResult } from '../ai.mjs';
-import { inspect } from '../policy.mjs';
+import { classify } from '../verdict.mjs';
 
 function settings(t) {
   const dir = mkdtempSync(join(tmpdir(), 'mock-reader-'));
   t.after(() => rmSync(dir, { force: true, recursive: true }));
   return { GUARD_AI_DIR: dir, GUARD_AI_MODEL: 'gpt-5.4-mini' };
 }
-const invoice = {
-  risk: 'low',
-  reason: 'none',
-  category: 'invoice',
-  summary: null,
-  date: '2027-01-03',
-  amount: '27.00',
-  currency: 'DKK',
-};
+const verdict = { decision: 'allow', reason: 'none' };
 test('plan mode rejects missing authorization, ambient keys and mixed settings', async (t) => {
   const env = settings(t);
   t.mock.method(globalThis, 'fetch', async () => {
     throw Error('Network disabled');
   });
-  await assert.rejects(screen('sample', 'summary', env), /Sign in/);
+  await assert.rejects(screen('sample', 'screen', env), /Sign in/);
   assert.equal(globalThis.fetch.mock.calls.length, 0);
   assert.throws(() => client({ ...env, GUARD_AI_KEY: 'fake' }));
   assert.throws(() => client({ ...env, GUARD_AI_PROVIDER: 'google' }));
@@ -68,7 +59,7 @@ test('Pi ChatGPT login with mocked exchange, refresh and Responses transport', a
       type: 'message',
       id: 'msg_test',
       role: 'assistant',
-      content: [{ type: 'output_text', text: JSON.stringify(invoice), annotations: [] }],
+      content: [{ type: 'output_text', text: JSON.stringify(verdict), annotations: [] }],
     };
     const events = [
       { type: 'response.created', response: { id: 'resp_test' } },
@@ -83,7 +74,7 @@ test('Pi ChatGPT login with mocked exchange, refresh and Responses transport', a
         type: 'response.output_text.delta',
         output_index: 0,
         content_index: 0,
-        delta: JSON.stringify(invoice),
+        delta: JSON.stringify(verdict),
       },
       { type: 'response.output_item.done', output_index: 0, item },
       {
@@ -121,21 +112,8 @@ test('Pi ChatGPT login with mocked exchange, refresh and Responses transport', a
     { agentName: appName, getDeviceId: credentials.getDeviceId }
   );
   assert.equal(statSync(join(env.GUARD_AI_DIR, 'chatgpt.json')).mode & 0o777, 0o600);
-  const msg = {
-    id: 'a',
-    parentFolderId: 'b',
-    hasAttachments: false,
-    receivedDateTime: '2026-01-01T00:00:00Z',
-    internetMessageHeaders: [{ name: 'X-MS-Exchange-Organization-SCL', value: '1' }],
-    body: { contentType: 'html', content: '<p>Faktura 27.00 DKK 2027-01-03</p>' },
-  };
-  const data = await inspect(
-    async (name) => (name === 'list-mail-folder-messages' ? { value: [msg] } : msg),
-    'a',
-    (text, task) => screen(text, task, env),
-    () => {},
-    'invoice'
-  );
-  assert.deepEqual(data, filterResult(invoice, 'invoice'));
+  const data = await classify((text, task) => screen(text, task, env), 'Faktura på 27.00 DKK');
+  assert.deepEqual(data, verdict);
+  await assert.rejects(screen('sample', 'summary', env));
   assert.equal(requests.length, 3);
 });

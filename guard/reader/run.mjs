@@ -4,15 +4,10 @@ try {
   process.stdin.setEncoding('utf8');
   for await (const chunk of process.stdin) {
     input += chunk;
-    if (input.length > 40000) throw Error();
+    if (input.length > 300000) throw Error();
   }
   const { text, task } = JSON.parse(input);
-  if (
-    typeof text !== 'string' ||
-    !text.trim() ||
-    text.length > 6000 ||
-    !['date', 'invoice', 'summary'].includes(task)
-  )
+  if (typeof text !== 'string' || !text.trim() || text.length > 48000 || task !== 'screen')
     throw Error();
   process.stdout.write(JSON.stringify(await screen(text, task)));
 } catch {

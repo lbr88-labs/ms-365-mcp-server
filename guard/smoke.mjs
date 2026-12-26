@@ -57,6 +57,7 @@ try {
     assert.ok(custom);
     for (const mailFolderId of ['inbox', 'junkemail', custom.id]) {
       const rows = await call('list-mail-folder-messages', {
+        select: 'id,parentFolderId,receivedDateTime',
         mailFolderId,
         top: 2,
         orderby: 'receivedDateTime desc',
