@@ -68,7 +68,10 @@ test('stdio guard, real sandbox, synthetic upstream and independent approvals', 
   const root = mkdtempSync(join(process.cwd(), '.guard-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, 'dist'));
-  cpSync(new URL('./', import.meta.url), join(root, 'guard'), { recursive: true });
+  cpSync(new URL('./', import.meta.url), join(root, 'guard'), {
+    recursive: true,
+    filter: (path) => !path.endsWith('/node_modules'),
+  });
   writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', version: '1.0.0' }));
   writeFileSync(join(root, 'dist/index.js'), mock);
   const connect = async (extra) => {
@@ -92,6 +95,28 @@ test('stdio guard, real sandbox, synthetic upstream and independent approvals', 
     assert.doesNotMatch(events(), /get-mail-message/);
   } finally {
     await off.close();
+  }
+  const ai = await connect({
+    GUARD_AI_ENABLED: '1',
+    GUARD_AI_DIR: root,
+    GUARD_AI_MODEL: 'invalid',
+    GUARD_ENABLE_APPROVALS: '1',
+    GUARD_CLASSIFIER_PYTHON: '',
+  });
+  try {
+    assert.deepEqual(
+      (await ai.listTools()).tools.map((t) => t.name),
+      ['inbox-triage', 'read-screened-mail']
+    );
+    const read = async (messageId) =>
+      ai.callTool({ name: 'read-screened-mail', arguments: { messageId, task: 'summary' } });
+    assert.match((await read('junk')).content[0].text, /Junk/);
+    assert.ok(JSON.parse((await read('hidden')).content[0].text).withheld);
+    const failed = await read('benign');
+    assert.ok(failed.isError);
+    assert.doesNotMatch(JSON.stringify(failed), /Meeting|tomorrow|PRIVATE/);
+  } finally {
+    await ai.close();
   }
   const client = await connect({ MS365_MCP_CLIENT_ID: 'synthetic-sentinel' });
   const call = (messageId) => client.callTool({ name: 'inbox-triage', arguments: { messageId } });

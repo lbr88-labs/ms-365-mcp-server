@@ -1,3 +1,4 @@
+import { filterResult } from './ai.mjs';
 import { parse } from 'parse5';
 import { verify, createPublicKey } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
@@ -31,8 +32,11 @@ export const classification = z
   })
   .strict();
 const warning = {
+  withheld: true,
+  needsReview: true,
   blocked: true,
-  warning: 'Possible junk, external folder or unknown classification. Review directly in Outlook.',
+  warning:
+    'Warning: possible Junk, spam, phishing, moved or unverified mail. Content withheld. Review in Outlook.',
 };
 
 export function visible(body) {
@@ -93,7 +97,33 @@ export function visible(body) {
   };
 }
 
-export async function inspect(call, messageId, worker, audit) {
+function eligible(msg, item) {
+  if (
+    msg.hasAttachments !== false ||
+    msg.id !== item.id ||
+    msg.parentFolderId !== item.parentFolderId ||
+    !Array.isArray(msg.internetMessageHeaders)
+  )
+    return false;
+  const scores = msg.internetMessageHeaders.filter(
+    (h) => h.name.toLowerCase() === 'x-ms-exchange-organization-scl'
+  );
+  if (
+    scores.length !== 1 ||
+    !/^([0-4])$/.test(scores[0].value.trim()) ||
+    msg.internetMessageHeaders.some(
+      (h) =>
+        /^(x-forefront-antispam-report|x-microsoft-antispam-mailbox-delivery)$/i.test(h.name) &&
+        /\b(SFV:(SPM|SKS|SKB|BLK)|DEST:J|SCL:[5-9]|CAT:(SPM|PHSH|HPHSH|MALW|HSPM|SPOOF|DIMP|UIMP|GIMP|BULK))\b/i.test(
+          h.value
+        )
+    )
+  )
+    return false;
+  return true;
+}
+
+export async function inspect(call, messageId, worker, audit, task) {
   const list = await call('list-mail-folder-messages', {
     mailFolderId: 'inbox',
     select: fields,
@@ -117,33 +147,21 @@ export async function inspect(call, messageId, worker, audit) {
   };
   if (!item) return deny();
   if (item.hasAttachments || !worker) return { untrusted: true, withheld: true, needsReview: true };
+  const preflight = await call('get-mail-message', {
+    messageId,
+    select: fields + ',internetMessageHeaders',
+  });
+  if (!eligible(preflight, item)) return deny();
   const msg = await call('get-mail-message', {
     messageId,
     select: fields + ',internetMessageHeaders,body',
   });
-  if (
-    msg.id !== item.id ||
-    msg.parentFolderId !== item.parentFolderId ||
-    !Array.isArray(msg.internetMessageHeaders)
-  )
-    return deny();
-  const scores = msg.internetMessageHeaders.filter(
-    (h) => h.name.toLowerCase() === 'x-ms-exchange-organization-scl'
-  );
-  if (
-    scores.length !== 1 ||
-    !/^([0-4])$/.test(scores[0].value.trim()) ||
-    msg.internetMessageHeaders.some(
-      (h) =>
-        /^(x-forefront-antispam-report|x-microsoft-antispam-mailbox-delivery)$/i.test(h.name) &&
-        /\b(SFV:SPM|DEST:J|CAT:(SPM|PHSH|HPHSH|MALW|HSPM))\b/i.test(h.value)
-    )
-  )
-    return deny();
+  if (!eligible(msg, item)) return deny();
   const result = visible(msg.body);
   if (result.suspicious) audit('possible-hidden-content');
   if (msg.hasAttachments !== false || result.suspicious || !result.text)
     return { untrusted: true, withheld: true, needsReview: true };
+  if (task) return filterResult(await worker(result.text, task), task);
   return { untrusted: true, ...classification.parse(await worker(result.text)) };
 }
 
