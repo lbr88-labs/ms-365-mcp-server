@@ -131,7 +131,7 @@ export function createFirewall(call, reader, cache = verdictCache()) {
         before.id !== messageId ||
         (expected &&
           (before.parentFolderId !== expected.parentFolderId ||
-            (expected.changeKey && expected.changeKey !== before.changeKey)))
+            (!opts.search && expected.changeKey && expected.changeKey !== before.changeKey)))
       )
         throw Error();
       const base = meta(before);
@@ -275,7 +275,15 @@ export function createFirewall(call, reader, cache = verdictCache()) {
     const junk = junkPage.value.length ? id(junkPage.value[0].parentFolderId) : null;
     if (name === 'get-mail-message') return read(args.messageId, junk, { keys, warningToken });
     const bulk = name === 'read-mail-text';
-    const options = { keys, bulk, maxChars: args.maxChars, maxRecipients: args.maxRecipients };
+    // The search index may lag the mailbox. Only borrow the ID and folder from a hit.
+    // The preflight and original read must still agree on the live revision.
+    const options = {
+      keys,
+      bulk,
+      search: Boolean(query.search),
+      maxChars: args.maxChars,
+      maxRecipients: args.maxRecipients,
+    };
     const { folderId, messageIds, ...other } = query;
     if (bulk && messageIds !== undefined) {
       if (
