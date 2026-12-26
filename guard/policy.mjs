@@ -27,7 +27,7 @@ const fields = 'id,parentFolderId,receivedDateTime,hasAttachments';
 export const classification = z
   .object({
     category: z.enum(['meeting', 'invoice', 'support', 'other']),
-    needsReview: z.boolean(),
+    needsReview: z.literal(true),
   })
   .strict();
 const warning = {
@@ -52,26 +52,29 @@ export function visible(body) {
       continue;
     }
     if (
-      [
-        '#comment',
-        'script',
-        'style',
-        'template',
-        'noscript',
-        'iframe',
-        'object',
-        'svg',
-        'math',
+      ![
+        '#document',
+        'html',
         'head',
-        'img',
-        'link',
-        'audio',
-        'video',
-        'canvas',
+        'body',
+        'p',
+        'div',
+        'span',
+        'br',
+        'b',
+        'i',
+        'strong',
+        'em',
+        'ul',
+        'ol',
+        'li',
+        'blockquote',
+        'pre',
       ].includes(node.nodeName) ||
-      node.attrs?.some((a) => ['hidden', 'inert', 'aria-hidden', 'style', 'class'].includes(a.name))
+      node.attrs?.length ||
+      (node.nodeName === 'head' && node.childNodes.length)
     ) {
-      if (node.nodeName !== 'head' || node.childNodes.length) suspicious = true;
+      suspicious = true;
       continue;
     }
     if (node.childNodes) stack.push(...node.childNodes.slice().reverse());
@@ -81,7 +84,13 @@ export function visible(body) {
     .replace(/[\p{Cf}\p{Cc}]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  return { suspicious: suspicious || /[\p{Cf}]/u.test(text.join('')), text: clean.slice(0, 6000) };
+  return {
+    suspicious:
+      suspicious ||
+      clean.length > 6000 ||
+      /[\p{Default_Ignorable_Code_Point}]/u.test(text.join('')),
+    text: clean.slice(0, 6000),
+  };
 }
 
 export async function inspect(call, messageId, worker, audit) {
@@ -107,7 +116,7 @@ export async function inspect(call, messageId, worker, audit) {
     return warning;
   };
   if (!item) return deny();
-  if (!worker) return { untrusted: true, withheld: true, needsReview: true };
+  if (item.hasAttachments || !worker) return { untrusted: true, withheld: true, needsReview: true };
   const msg = await call('get-mail-message', {
     messageId,
     select: fields + ',internetMessageHeaders,body',
@@ -133,7 +142,7 @@ export async function inspect(call, messageId, worker, audit) {
     return deny();
   const result = visible(msg.body);
   if (result.suspicious) audit('possible-hidden-content');
-  if (item.hasAttachments || msg.hasAttachments || result.suspicious || !result.text || !worker)
+  if (msg.hasAttachments !== false || result.suspicious || !result.text)
     return { untrusted: true, withheld: true, needsReview: true };
   return { untrusted: true, ...classification.parse(await worker(result.text)) };
 }

@@ -4,13 +4,19 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
-import { createConnection } from 'node:net';
+import { classify } from './worker.mjs';
 import { z } from 'zod';
 import { inspect, authorize, actions } from './policy.mjs';
 
 const env = process.env;
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-const writes = Boolean(env.GUARD_PUBLIC_KEY && env.GUARD_STATE && env.GUARD_AUDIENCE);
+const writes = Boolean(
+  !env.GUARD_CLASSIFIER_PYTHON &&
+  env.GUARD_ENABLE_APPROVALS === '1' &&
+  env.GUARD_PUBLIC_KEY &&
+  env.GUARD_STATE &&
+  env.GUARD_AUDIENCE
+);
 const config = writes
   ? {
       publicKey: readFileSync(env.GUARD_PUBLIC_KEY),
@@ -32,7 +38,11 @@ await upstream.connect(
         ? ['--preset', 'outlook,onedrive']
         : ['--enabled-tools', '^(' + allowed.join('|') + ')$', ...(writes ? [] : ['--read-only'])]),
     ],
-    env: { ...env, MS365_MCP_BODY_FORMAT: 'html', MS365_MCP_REQUIRE_CONFIRM: 'true' },
+    env: {
+      ...Object.fromEntries(Object.entries(env).filter(([k]) => !k.startsWith('GUARD_'))),
+      MS365_MCP_BODY_FORMAT: 'html',
+      MS365_MCP_REQUIRE_CONFIRM: 'true',
+    },
     stderr: 'ignore',
   })
 );
@@ -41,34 +51,6 @@ async function call(name, args) {
   if (r.isError) throw Error();
   if (actions.includes(name)) return { submitted: true };
   return JSON.parse(r.content[0].text);
-}
-function worker(text) {
-  return new Promise((resolve, reject) => {
-    const socket = createConnection({ path: env.GUARD_SOCKET });
-    let data = '';
-    const fail = () => {
-      socket.destroy();
-      reject(Error());
-    };
-    const timer = setTimeout(fail, 15000);
-    socket.once('close', () => clearTimeout(timer));
-    socket
-      .on('error', fail)
-      .on('connect', () => socket.write(JSON.stringify({ text }) + '\n'))
-      .on('data', (chunk) => {
-        data += chunk;
-        if (data.length > 256) return fail();
-        if (data.includes('\n')) {
-          try {
-            resolve(JSON.parse(data));
-            socket.destroy();
-          } catch {
-            fail();
-          }
-        }
-      })
-      .on('end', fail);
-  });
 }
 const wrap = (fn) => async (input) => {
   try {
@@ -87,7 +69,9 @@ serveStdio(() => {
         'Recent Inbox metadata only. Supply a listed ID for untrusted classification. Junk and unknown messages are withheld.',
       inputSchema: z.object({ messageId: z.string().max(512).optional() }).strict(),
     },
-    wrap(({ messageId }) => inspect(call, messageId, env.GUARD_SOCKET ? worker : null, audit))
+    wrap(({ messageId }) =>
+      inspect(call, messageId, env.GUARD_CLASSIFIER_PYTHON ? classify : null, audit)
+    )
   );
   if (writes)
     server.registerTool(
