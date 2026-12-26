@@ -1,6 +1,6 @@
 # Restricted Outlook entry point
 
-Run npm ci --include=dev, npm run generate and npm run build from the repository root. Start with node guard/server.mjs over stdio. The original CLI remains unguarded. GUARD_ENTRY can point to an existing trusted installation instead of a local build. GUARD_SCOPES retains an existing Outlook and OneDrive consent set behind the adapter. Keep the upstream process, environment and token cache inaccessible to untrusted clients. This adapter does not revoke tokens or protect alternate paths such as forwarding, administrative shells, or direct Graph access.
+Run npm ci --include=dev, npm run generate and npm run build from the repository root. Start with node guard/server.mjs over stdio. The original CLI remains unguarded. GUARD_SCOPES retains an existing Outlook and OneDrive consent set behind the adapter. Keep the upstream process, environment and token cache inaccessible to untrusted clients. This adapter does not revoke tokens or protect alternate paths such as forwarding, administrative shells, or direct Graph access.
 
 The default interface lists 20 recent Inbox records (opaque ID, time, attachment flag). Other folders are excluded. Without GUARD_SOCKET even an eligible ID returns a review flag without fetching its body. With a worker, a matching folder and low spam score are required. Ambiguous markup, attachments and missing scores are withheld. HTML filtering is conservative and incomplete. Treat every classification as untrusted.
 

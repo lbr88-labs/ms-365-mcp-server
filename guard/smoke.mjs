@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +13,11 @@ try {
       stderr: 'inherit',
     })
   );
+  const expected = JSON.parse(
+    readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+  ).version;
+  assert.equal(client.getServerVersion()?.version, expected);
+  console.log('Verified version', expected);
   assert.deepEqual(
     (await client.listTools()).tools.map((t) => t.name),
     ['inbox-triage']

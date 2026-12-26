@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { inspect, authorize, actions } from './policy.mjs';
 
 const env = process.env;
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const writes = Boolean(env.GUARD_PUBLIC_KEY && env.GUARD_STATE && env.GUARD_AUDIENCE);
 const config = writes
   ? {
@@ -18,13 +19,13 @@ const config = writes
     }
   : null;
 const audit = (event) => console.error(JSON.stringify({ time: new Date().toISOString(), event }));
-const upstream = new Client({ name: 'guard-client', version: '1.0.0' });
+const upstream = new Client({ name: 'guard-client', version });
 const allowed = ['list-mail-folder-messages', 'get-mail-message', ...(writes ? actions : [])];
 await upstream.connect(
   new StdioClientTransport({
     command: process.execPath,
     args: [
-      env.GUARD_ENTRY || fileURLToPath(new URL('../dist/index.js', import.meta.url)),
+      fileURLToPath(new URL('../dist/index.js', import.meta.url)),
       '--org-mode',
       ...(env.GUARD_SCOPES ? ['--allowed-scopes', env.GUARD_SCOPES] : []),
       ...(env.GUARD_SCOPES
@@ -78,7 +79,7 @@ const wrap = (fn) => async (input) => {
   }
 };
 serveStdio(() => {
-  const server = new McpServer({ name: 'guarded-mail', version: '1.0.0' });
+  const server = new McpServer({ name: 'guarded-mail', version });
   server.registerTool(
     'inbox-triage',
     {
