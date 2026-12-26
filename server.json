@@ -3,7 +3,7 @@
   "name": "io.github.lbr88-labs/ms-365-mcp-server",
   "title": "Microsoft 365 MCP Server",
   "description": "Interact with Microsoft 365 and Office services through the Microsoft Graph API.",
-  "version": "0.208.0-lbr88.1",
+  "version": "0.208.0-lbr88.2",
   "repository": {
     "url": "https://github.com/lbr88-labs/ms-365-mcp-server",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "npm",
       "identifier": "@lbr88-labs/ms-365-mcp-server",
-      "version": "0.208.0-lbr88.1",
+      "version": "0.208.0-lbr88.2",
       "transport": {
         "type": "stdio"
       }
