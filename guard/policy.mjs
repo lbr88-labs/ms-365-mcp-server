@@ -1,4 +1,3 @@
-import { filterResult } from './ai.mjs';
 import { parse } from 'parse5';
 import { verify, createPublicKey } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
@@ -123,7 +122,7 @@ function eligible(msg, item) {
   return true;
 }
 
-export async function inspect(call, messageId, worker, audit, task) {
+export async function inspect(call, messageId, worker, audit) {
   const list = await call('list-mail-folder-messages', {
     mailFolderId: 'inbox',
     select: fields,
@@ -161,7 +160,6 @@ export async function inspect(call, messageId, worker, audit, task) {
   if (result.suspicious) audit('possible-hidden-content');
   if (msg.hasAttachments !== false || result.suspicious || !result.text)
     return { untrusted: true, withheld: true, needsReview: true };
-  if (task) return filterResult(await worker(result.text, task), task);
   return { untrusted: true, ...classification.parse(await worker(result.text)) };
 }
 

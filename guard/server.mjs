@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { createFirewall, isMail } from './firewall.mjs';
 import { join } from 'node:path';
 import { verdictCache } from './verdict.mjs';
-import { runReader } from './ai.mjs';
+import { runReader } from './reader.mjs';
 
 const env = process.env;
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
