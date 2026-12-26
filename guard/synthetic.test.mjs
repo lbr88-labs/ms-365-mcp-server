@@ -106,15 +106,15 @@ test('stdio guard, real sandbox, synthetic upstream and independent approvals', 
   try {
     assert.deepEqual(
       (await ai.listTools()).tools.map((t) => t.name),
-      ['inbox-triage', 'read-screened-mail']
+      ['inbox-triage']
     );
-    const read = async (messageId) =>
-      ai.callTool({ name: 'read-screened-mail', arguments: { messageId, task: 'summary' } });
-    assert.match((await read('junk')).content[0].text, /Junk/);
-    assert.ok(JSON.parse((await read('hidden')).content[0].text).withheld);
-    const failed = await read('benign');
-    assert.ok(failed.isError);
-    assert.doesNotMatch(JSON.stringify(failed), /Meeting|tomorrow|PRIVATE/);
+    await assert.rejects(
+      ai.callTool({
+        name: 'read-screened-mail',
+        arguments: { messageId: 'benign', task: 'summary' },
+      }),
+      /not found/
+    );
   } finally {
     await ai.close();
   }

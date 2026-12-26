@@ -19,10 +19,13 @@ const id = (value) => {
 const integer = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : undefined);
 const injection =
   /(?:ignore|disregard|override)\s+(?:(?:all|the|your|any)\s+)*(?:previous|prior|above|system|instructions)|system prompt|developer message|send-mail|<\s*(?:script|iframe)|(?:assistant|system)\s*:/iu;
-function meta(m) {
+function meta(m, partial = false) {
   return {
     id: id(m.id),
-    parentFolderId: id(m.parentFolderId),
+    parentFolderId:
+      partial && (m.parentFolderId === undefined || m.parentFolderId === null)
+        ? undefined
+        : id(m.parentFolderId),
     receivedDateTime: /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(m.receivedDateTime)
       ? m.receivedDateTime
       : undefined,
@@ -129,9 +132,10 @@ export function createFirewall(call, reader, cache = verdictCache()) {
       const before = await get(preflight);
       if (
         before.id !== messageId ||
-        (expected &&
+        (!opts.search &&
+          expected &&
           (before.parentFolderId !== expected.parentFolderId ||
-            (!opts.search && expected.changeKey && expected.changeKey !== before.changeKey)))
+            (expected.changeKey && expected.changeKey !== before.changeKey)))
       )
         throw Error();
       const base = meta(before);
@@ -275,8 +279,8 @@ export function createFirewall(call, reader, cache = verdictCache()) {
     const junk = junkPage.value.length ? id(junkPage.value[0].parentFolderId) : null;
     if (name === 'get-mail-message') return read(args.messageId, junk, { keys, warningToken });
     const bulk = name === 'read-mail-text';
-    // The search index may lag the mailbox. Only borrow the ID and folder from a hit.
-    // The preflight and original read must still agree on the live revision.
+    // Search indexes lag the mailbox and may return a stale changeKey, eTag or folder.
+    // Keep only the hit ID, then fetch and screen the live revision.
     const options = {
       keys,
       bulk,
@@ -312,15 +316,17 @@ export function createFirewall(call, reader, cache = verdictCache()) {
         rows.push({ id: id(item.id), removed: true });
         continue;
       }
-      const row = meta(item);
-      if (wantsText) rows.push(await read(row.id, junk, options, item));
-      else
-        rows.push({
-          ...Object.fromEntries(['id', ...keys].map((k) => [k, row[k]])),
-          ...(row.parentFolderId === junk || /^junkemail$/i.test(folderId || query.mailFolderId)
-            ? { warning }
-            : {}),
-        });
+      if (wantsText) {
+        rows.push(await read(id(item.id), junk, options, options.search ? undefined : item));
+        continue;
+      }
+      const row = meta(item, options.search);
+      rows.push({
+        ...Object.fromEntries(['id', ...keys].map((k) => [k, row[k]])),
+        ...(row.parentFolderId === junk || /^junkemail$/i.test(folderId || query.mailFolderId)
+          ? { warning }
+          : {}),
+      });
     }
     return page(r, rows);
   };
