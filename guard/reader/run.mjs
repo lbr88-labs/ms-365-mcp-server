@@ -1,3 +1,4 @@
+import { exitCode } from '../diagnostics.mjs';
 import { screen } from './provider.mjs';
 try {
   let input = '';
@@ -10,6 +11,6 @@ try {
   if (typeof text !== 'string' || !text.trim() || text.length > 48000 || task !== 'screen')
     throw Error();
   process.stdout.write(JSON.stringify(await screen(text, task)));
-} catch {
-  process.exitCode = 1;
+} catch (error) {
+  process.exitCode = exitCode(error);
 }

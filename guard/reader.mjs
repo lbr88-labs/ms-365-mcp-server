@@ -1,3 +1,4 @@
+import { failure, workerFailure } from './diagnostics.mjs';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -18,11 +19,11 @@ export function runReader(text, task = 'screen') {
       [fileURLToPath(new URL('./reader/run.mjs', import.meta.url))],
       { env, cwd: '/', timeout: 30000, killSignal: 'SIGKILL', maxBuffer: 8192 },
       (err, out) => {
-        if (err) return reject(Error());
+        if (err) return reject(workerFailure(err));
         try {
           resolve(JSON.parse(out));
         } catch {
-          reject(Error());
+          reject(failure('invalid-response'));
         }
       }
     );
