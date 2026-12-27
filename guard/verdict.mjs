@@ -1,3 +1,4 @@
+import { failure } from './diagnostics.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   mkdirSync,
@@ -33,9 +34,10 @@ export function verdictCache(dir, namespace, now = Date.now) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (!privatePath(dir, true)) throw Error('Private verdict directory required');
   }
-  async function assess(key, compute) {
+  async function assess(key, compute, observe) {
     const path = dir && join(dir, key);
     let entry = memory.get(key);
+    const source = entry ? 'memory' : 'disk';
     if (path && !entry) {
       try {
         if (privatePath(path, false)) entry = JSON.parse(readFileSync(path, 'utf8'));
@@ -45,8 +47,12 @@ export function verdictCache(dir, namespace, now = Date.now) {
     }
     if (entry?.key === key && entry.until > now() && entry.until <= now() + ttl) {
       const result = schema.safeParse(entry.verdict);
-      if (result.success) return result.data;
+      if (result.success) {
+        observe(source);
+        return result.data;
+      }
     }
+    observe('miss');
     const verdict = schema.parse(await compute());
     entry = { key, until: now() + ttl, verdict };
     if (memory.size >= 4096) memory.delete(memory.keys().next().value);
@@ -70,21 +76,24 @@ export function verdictCache(dir, namespace, now = Date.now) {
     }
     return verdict;
   }
-  return (identity, compute) => {
+  return (identity, compute, observe = () => {}) => {
     const key = createHash('sha256')
       .update(JSON.stringify([namespace, identity]))
       .digest('hex');
     if (!active.has(key))
       active.set(
         key,
-        assess(key, compute).finally(() => active.delete(key))
+        assess(key, compute, observe).finally(() => active.delete(key))
       );
+    else observe('shared');
     return active.get(key);
   };
 }
 export async function classify(reader, text) {
   for (let pos = 0; pos < text.length; pos += 47000) {
-    const v = schema.parse(await reader(text.slice(pos, pos + 48000), 'screen'));
+    const parsed = schema.safeParse(await reader(text.slice(pos, pos + 48000), 'screen'));
+    if (!parsed.success) throw failure('invalid-verdict');
+    const v = parsed.data;
     if (v.decision === 'block') return v;
     if (pos + 48000 >= text.length) return v;
   }

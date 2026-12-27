@@ -1,3 +1,4 @@
+import { failure, reportFailure } from './diagnostics.mjs';
 import { randomUUID } from 'node:crypto';
 import { classify, verdictCache } from './verdict.mjs';
 import { parseFragment } from 'parse5';
@@ -81,7 +82,7 @@ function screeningInput(message) {
   )
     throw Error();
   const raw = JSON.stringify(message);
-  if (raw.length > 1500000) throw Error();
+  if (raw.length > 1500000) throw failure('too-large');
   // Decode entities and join split text for inspection only. Never serialize this copy back to Outlook.
   const chunks = [];
   if (body.contentType.toLowerCase() === 'html') {
@@ -105,7 +106,7 @@ function screeningInput(message) {
       .split(',')
       .some((t) => t.trim() && scope.includes(t.trim().toLowerCase()))
   )
-    throw Error();
+    throw failure('excluded');
   return { input, scope };
 }
 const metadata = fields.split(',');
@@ -126,6 +127,9 @@ export function createFirewall(call, reader, cache = verdictCache()) {
   const warned = new Map();
   async function read(messageId, junk, opts, expected) {
     const no = { id: id(messageId), withheld: true, needsReview: true, untrusted: true };
+    const start = performance.now();
+    let stage = 'preflight',
+      outcome = 'unused';
     try {
       const get = (select) =>
         call('get-mail-message', { messageId, ...(select ? { select } : {}) });
@@ -137,7 +141,8 @@ export function createFirewall(call, reader, cache = verdictCache()) {
           (before.parentFolderId !== expected.parentFolderId ||
             (expected.changeKey && expected.changeKey !== before.changeKey)))
       )
-        throw Error();
+        throw failure('revision');
+      stage = 'headers';
       const base = meta(before);
       const spam = flagged(before, junk);
       if (spam) {
@@ -160,56 +165,71 @@ export function createFirewall(call, reader, cache = verdictCache()) {
         warned.delete(opts.warningToken);
       }
       if (!reader) return { ...base, ...no, reason: 'reader-disabled' };
+      stage = 'fetch';
       const original = await get();
       if (
         original.id !== messageId ||
         original.changeKey !== before.changeKey ||
         original.parentFolderId !== before.parentFolderId
       )
-        throw Error();
+        throw failure('revision');
       const message = { ...original, internetMessageHeaders: before.internetMessageHeaders };
       const missing = opts.keys?.filter((k) => !Object.hasOwn(message, k)) || [];
       if (missing.length) {
+        stage = 'fields';
         const extra = await get(['id', 'changeKey', 'parentFolderId', ...missing].join(','));
         if (
           extra.id !== messageId ||
           extra.changeKey !== before.changeKey ||
           extra.parentFolderId !== before.parentFolderId
         )
-          throw Error();
+          throw failure('revision');
         for (const k of missing) if (Object.hasOwn(extra, k)) message[k] = extra[k];
       }
+      stage = 'input';
       const { input, scope } = screeningInput(message);
       if (injection.test(scope)) return { ...no, reason: 'injection' };
-      const verdict = await cache([messageId, before.changeKey, before.parentFolderId, input], () =>
-        classify(reader, input)
+      stage = 'cache';
+      outcome = 'error';
+      const verdict = await cache(
+        [messageId, before.changeKey, before.parentFolderId, input],
+        () => {
+          stage = 'reader';
+          return classify(reader, input);
+        },
+        (result) => {
+          outcome = result;
+          if (result === 'shared') stage = 'reader';
+        }
       );
       if (verdict.decision !== 'allow') return { ...no, reason: verdict.reason };
       if (opts.bulk) {
         // Native text view is explicitly requested. Bind it to the same screened revision.
+        stage = 'text';
         const items = await call('read-mail-text', {
           messageIds: [messageId],
           maxChars: opts.maxChars,
           maxRecipients: opts.maxRecipients,
         });
         const entry = items[0];
+        stage = 'revalidate';
         const after = await get(preflight);
+        if (entry?.id !== messageId || entry.error) throw failure('invalid-response');
         if (
-          entry?.id !== messageId ||
-          entry.error ||
           after.id !== messageId ||
           after.changeKey !== before.changeKey ||
           after.parentFolderId !== before.parentFolderId ||
           flagged(after, junk) !== spam
         )
-          throw Error();
+          throw failure('revision');
         return entry;
       }
       if (!opts.keys) return original;
       return Object.fromEntries(
         ['id', ...opts.keys].filter((k) => Object.hasOwn(message, k)).map((k) => [k, message[k]])
       );
-    } catch {
+    } catch (error) {
+      reportFailure(stage, error, start, outcome);
       return { ...no, reason: 'screening-unavailable' };
     }
   }

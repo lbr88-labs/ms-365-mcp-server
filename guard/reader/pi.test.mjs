@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { appName, client, screen } from './provider.mjs';
+import { exitCode } from '../diagnostics.mjs';
 import { classify } from '../verdict.mjs';
 
 function settings(t) {
@@ -37,6 +38,8 @@ test('Pi ChatGPT login with mocked exchange, refresh and Responses transport', a
   const host = credentials.getDeviceId();
   assert.equal(client(env).credentials.getDeviceId(), host);
   const requests = [];
+  let output = JSON.stringify(verdict);
+  let unavailable = false;
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const req = new Request(url, init);
     requests.push(req.url);
@@ -50,6 +53,7 @@ test('Pi ChatGPT login with mocked exchange, refresh and Responses transport', a
       });
     }
     assert.equal(req.url, 'https://api.openai.com/v1/responses');
+    if (unavailable) return new Response('REDACTION_SENTINEL', { status: 503 });
     const body = await req.json();
     assert.equal(body.store, false);
     assert.ok(!body.tools?.length);
@@ -59,7 +63,7 @@ test('Pi ChatGPT login with mocked exchange, refresh and Responses transport', a
       type: 'message',
       id: 'msg_test',
       role: 'assistant',
-      content: [{ type: 'output_text', text: JSON.stringify(verdict), annotations: [] }],
+      content: [{ type: 'output_text', text: output, annotations: [] }],
     };
     const events = [
       { type: 'response.created', response: { id: 'resp_test' } },
@@ -74,7 +78,7 @@ test('Pi ChatGPT login with mocked exchange, refresh and Responses transport', a
         type: 'response.output_text.delta',
         output_index: 0,
         content_index: 0,
-        delta: JSON.stringify(verdict),
+        delta: output,
       },
       { type: 'response.output_item.done', output_index: 0, item },
       {
@@ -116,4 +120,13 @@ test('Pi ChatGPT login with mocked exchange, refresh and Responses transport', a
   assert.deepEqual(data, verdict);
   await assert.rejects(screen('sample', 'summary', env));
   assert.equal(requests.length, 3);
+  output = 'REDACTION_SENTINEL';
+  await assert.rejects(screen('Faktura', 'screen', env), (error) => exitCode(error) === 24);
+  unavailable = true;
+  await assert.rejects(screen('Faktura', 'screen', env), (error) => exitCode(error) === 22);
+  assert.equal(requests.length, 5);
+  unavailable = false;
+  output = JSON.stringify(verdict);
+  assert.deepEqual(await screen('Faktura', 'screen', env), verdict);
+  assert.equal(requests.length, 6);
 });

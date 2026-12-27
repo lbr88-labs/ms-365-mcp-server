@@ -8,6 +8,19 @@ The guard inspects a separate copy including HTML source, decoded content and he
 
 Junk and spam markers trigger a warning before model access. Only on explicit user direction may a client return the one-use warningToken on get-mail-message for that same message and version within five minutes on the same connection. Never automatically retry a warning. Without a configured reader, bodies stay withheld. Set GUARD_EXCLUDE_TERMS to comma-separated matching terms to withhold before inference. Exclusions and risk classification are best effort. Direct Graph access, forwarded mail and other applications are outside this boundary.
 
+## Screening diagnostics
+
+Each read that returns `screening-unavailable` emits one JSON line on the firewall's standard error stream. Capture stderr separately from MCP stdout. No configuration change is needed. The guard does not store a diagnostic history. Successful screens, normal risk blocks, warnings and disabled-reader responses do not emit these events.
+
+- `stage` identifies the operation that failed, from preflight and input validation through the reader and final text revalidation.
+- `category` is a fixed label. For example, `refresh-busy` means the reader found the refresh lock already present. A stale lock can cause the same result. `invalid-response` covers unusable output and `invalid-verdict` means the parsed decision failed validation.
+- `elapsedMs` measures the whole per-message attempt with a monotonic clock.
+- `cache` records `unused`, `miss`, `memory`, `disk`, `shared` (joined an in-flight assessment) or `error`. A hit can precede a failure in the subsequent text read.
+
+Unexpected labels fall back to fixed categories or `unknown`. The reader conveys failure categories through reserved exit codes. The record contains no mail fields, identifiers, cache keys, provider output or exception text. It cannot link separate attempts or explain earlier failures. Keep unavailable items withheld. A failed assessment leaves no verdict and does not trigger an automatic retry.
+
+Run `node --test guard/diagnostics.test.mjs guard/reader/pi.test.mjs` after installing the locked dependencies to exercise the failure paths offline. For deployment and rollback follow the release procedure below. Never deploy a feature branch.
+
 ## Releases
 
 Review the comparison and trial merge locally. Preserve the fork version suffix, manual workflows and existing consent. Install locked dependencies at root and guard/reader, generate, build, run npm test and npm run test:guard with TEST_PYTHON pointing to Python 3 with libseccomp available. Run guard/reader/verify.mjs for the selected ChatGPT model. Merge passing changes into main and confirm the remote SHA.
