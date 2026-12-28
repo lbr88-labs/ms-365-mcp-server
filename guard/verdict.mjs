@@ -21,7 +21,7 @@ const schema = z
   .refine((v) => (v.decision === 'allow') === (v.reason === 'none'));
 // Validate inside the worker, before any provider output crosses into the guard.
 // The parent also validates the worker result and any cached verdict.
-export function parseVerdict(raw) {
+export function parseVerdict(raw, task = 'screen') {
   let value;
   try {
     if (typeof raw !== 'string' || raw.length > 3000) throw Error();
@@ -29,6 +29,21 @@ export function parseVerdict(raw) {
   } catch {
     throw failure('invalid-response');
   }
+  // The second opinion has a separate vocabulary. A normal mail allow
+  // accidentally returned for a file must never authorize delivery.
+  if (task === 'attachment-risk') {
+    if (
+      !value ||
+      Array.isArray(value) ||
+      typeof value !== 'object' ||
+      !Object.hasOwn(value, 'assessment') ||
+      !Object.hasOwn(value, 'risk') ||
+      Object.keys(value).length !== 2
+    )
+      throw failure('verdict-shape');
+    if (!['clear', 'hold'].includes(value.assessment)) throw failure('verdict-value');
+    value = { decision: value.assessment === 'clear' ? 'allow' : 'block', reason: value.risk };
+  } else if (task !== 'screen') throw failure('verdict-shape');
   if (
     !value ||
     typeof value !== 'object' ||
@@ -130,4 +145,11 @@ export async function classify(reader, text) {
     if (pos + 48000 >= text.length) return v;
   }
   throw Error();
+}
+
+// One independent decision for the entire bound pair, never a partial window.
+export async function assessAttachment(reader, evidence) {
+  const parsed = schema.safeParse(await reader(evidence, 'attachment-risk'));
+  if (!parsed.success) throw failure('invalid-verdict');
+  return parsed.data;
 }

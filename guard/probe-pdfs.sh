@@ -10,7 +10,7 @@ node --input-type=module - "$PDF_GUARD_HOME" <<'JS'
 import { config } from './guard/attachment.mjs';
 import { execFileSync } from 'node:child_process';
 const policy = config(process.argv[2]);
-execFileSync(process.execPath,['--test','guard/attachment.test.mjs'], {
+execFileSync(process.execPath,['--test','guard/attachment.test.mjs','guard/attachment-risk.test.mjs'], {
   env:{TEST_PDF_PARSER:policy.parser,TEST_PYTHON:policy.python}, stdio:'inherit',
 });
 JS

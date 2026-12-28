@@ -1,6 +1,21 @@
 // Additional requirements for a single PDF when the body reader held the mail.
 // Never use the body, sender display name or a vendor list as proof of identity.
-export function reviewEnvelope(message) {
+// A junk folder or a spam score can be a heuristic. Never reclassify a
+// provider enforcement, malware, high confidence or impersonation signal.
+export function providerHold(headers) {
+  return headers.some(
+    ({ name, value }) =>
+      /^(?:x-forefront-antispam-report|x-microsoft-antispam-mailbox-delivery|x-ms-exchange-organization-scl|x-spam-status|x-spam-flag)$/i.test(
+        name
+      ) &&
+      (/\b(?:CAT:(?:HPHSH|MALW|HSPM|SPOOF|DIMP|UIMP|GIMP)|SFV:(?:SKS|SKB|BLK)|SCL:[7-9]|quarantine|reject|malware|blocked)\b/i.test(
+        value
+      ) ||
+        (/^x-ms-exchange-organization-scl$/i.test(name) && /^[7-9]$/.test(value.trim())))
+  );
+}
+
+export function reviewEnvelope(message, spam = false) {
   const address = message.from?.emailAddress?.address?.toLowerCase();
   if (!address || address !== message.sender?.emailAddress?.address?.toLowerCase()) return false;
   const domain = /^[^@\s]+@([a-z0-9-]+(?:\.[a-z0-9-]+)+)$/.exec(address)?.[1];
@@ -53,12 +68,19 @@ export function reviewEnvelope(message) {
   )
     return false;
   const report = single('x-forefront-antispam-report');
-  if (!/^[0-4]$/.test(single('x-ms-exchange-organization-scl'))) return false;
+  const score = single('x-ms-exchange-organization-scl');
+  if (providerHold(headers) || !(spam ? /^[0-6]$/ : /^[0-4]$/).test(score)) return false;
   const fields = report.split(';').map((s) => s.trim());
-  for (const field of ['cat:none', 'sfv:nspm', 'dir:inb']) {
-    const entries = fields.filter((s) => s.startsWith(field.split(':')[0] + ':'));
-    if (entries.length !== 1 || entries[0] !== field) return false;
+  for (const [prefix, allowed] of [
+    ['cat:', spam ? ['cat:none', 'cat:spm', 'cat:bulk', 'cat:phsh'] : ['cat:none']],
+    ['sfv:', spam ? ['sfv:nspm', 'sfv:spm'] : ['sfv:nspm']],
+    ['dir:', ['dir:inb']],
+  ]) {
+    const entries = fields.filter((s) => s.startsWith(prefix));
+    if (entries.length !== 1 || !allowed.includes(entries[0])) return false;
   }
+  const scores = fields.filter((s) => s.startsWith('scl:'));
+  if (scores.length > 1 || (scores.length && scores[0] !== 'scl:' + score)) return false;
   const parts = result
     .split(';')
     .map((x) => x.trim())
@@ -77,14 +99,26 @@ export function reviewEnvelope(message) {
   return !/\b(?:fail|softfail|temperror|permerror|quarantine|reject)\b/.test(result);
 }
 
-// Local only. No PDF text is sent to a model. Do not deliver a second channel
+// Local veto before independent assessment. Do not deliver a second channel
 // for links, credential collection, payment redirection or assistant instructions.
-export function reviewText(value) {
+export function reviewTextRisk(value, prose = false) {
   const text = value.normalize('NFKC').toLowerCase();
-  if (/[\p{Cf}]/u.test(text)) return false;
-  if (/[a-z0-9-]\.[a-z]{2,}\b/u.test(text)) return false;
+  if (/[\p{Cf}]/u.test(text)) return 'review-format';
   const compact = text.replace(/\s+/gu, '');
-  return !/(?:https?:|www\.|mailto:|tel:|hxxps?:|[a-z0-9-]\.[a-z]{2,}\b|@|password|passcode|sign[ -]?in|log[ -]?in|verifyyour|scan(?:the)?qr|qrcode|credentials|bankdetails|wiretransfer|paymentlink|adgangskode|logind|mitid|betalingslink|klikher|assistant|chatgpt|ignoreinstructions|disregardinstructions)/u.test(
-    compact
-  );
+  const domain = /[a-z0-9-]\.[a-z]{2,}\b/u;
+  if (
+    domain.test(text) ||
+    (prose !== true && domain.test(compact)) ||
+    /(?:https?:|www\.|mailto:|tel:|hxxps?:|@|scan(?:the)?qr|qrcode|klikher)/u.test(compact)
+  )
+    return 'review-link-cue';
+  if (
+    /(?:password|passcode|sign[ -]?in|log[ -]?in|verifyyour|credentials|bankdetails|wiretransfer|paymentlink|adgangskode|logind|mitid|betalingslink)/u.test(
+      compact
+    )
+  )
+    return 'review-credential-or-payment';
+  if (/(?:assistant|chatgpt|ignoreinstructions|disregardinstructions)/u.test(compact))
+    return 'review-instruction';
+  return null;
 }

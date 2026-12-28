@@ -6,9 +6,9 @@ import {
   attachmentDetails,
   screeningDetails,
 } from './diagnostics.mjs';
-import { reviewEnvelope } from './attachment-review.mjs';
+import { reviewEnvelope, providerHold } from './attachment-review.mjs';
 import { randomUUID } from 'node:crypto';
-import { classify, verdictCache } from './verdict.mjs';
+import { classify, verdictCache, assessAttachment } from './verdict.mjs';
 import { parseFragment } from 'parse5';
 
 const listing = new Set([
@@ -115,7 +115,7 @@ function screeningInput(message) {
       .some((t) => t.trim() && scope.includes(t.trim().toLowerCase()))
   )
     throw failure('excluded');
-  return { input, scope };
+  return { input, scope, decoded: chunks.join(' ') };
 }
 const metadata = fields.split(',');
 function selection(select) {
@@ -130,7 +130,13 @@ export const isMail = (n) =>
   listing.has(n) ||
   folders.has(n) ||
   ['get-mail-message', 'read-mail-text', 'list-mail-attachments'].includes(n);
-export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy = null) {
+export function createFirewall(
+  call,
+  reader,
+  cache = verdictCache(),
+  pdfPolicy = null,
+  reviewer = null
+) {
   // Bound to this client and to the exact version which produced the warning.
   const warned = new Map();
   async function read(messageId, junk, opts, expected) {
@@ -164,9 +170,13 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
       stage = 'headers';
       const base = meta(before);
       const spam = flagged(before, junk);
-      if (spam) {
-        if (opts.attachmentId)
-          return { ...no, fileReason: 'message-withheld', details: ['review-required'] };
+      const hold = (detail) => ({ ...no, fileReason: 'message-withheld', details: [detail] });
+      if (opts.attachmentId && providerHold(before.internetMessageHeaders))
+        return hold('provider-hold');
+      if (spam && opts.attachmentId) {
+        if (!reviewer) return hold('review-disabled');
+        if (!reviewEnvelope(before, true)) return hold('review-authentication');
+      } else if (spam) {
         const prior = warned.get(opts.warningToken);
         if (
           !prior ||
@@ -209,8 +219,13 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
         for (const k of missing) if (Object.hasOwn(extra, k)) message[k] = extra[k];
       }
       stage = 'input';
-      const { input, scope } = screeningInput(message);
-      if (injection.test(scope)) return { ...no, reason: 'injection' };
+      const { input, scope, decoded } = screeningInput(message);
+      if (injection.test(scope))
+        return opts.attachmentId ? hold('message-injection') : { ...no, reason: 'injection' };
+      // A prior injection verdict always vetoes the request. A mail allow
+      // alone never clears Junk. The file decision uses a distinct cache key.
+      let independent = spam && Boolean(opts.attachmentId);
+      if (independent && input.length > 48000) return hold('review-limit');
       stage = 'cache';
       outcome = 'error';
       const verdict = await cache(
@@ -224,21 +239,18 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
           if (result === 'shared') stage = 'reader';
         }
       );
-      const independent = verdict.decision !== 'allow';
+      if (verdict.decision !== 'allow') {
+        if (!opts.attachmentId) return { ...no, reason: verdict.reason };
+        if (!['phishing', 'unclear'].includes(verdict.reason)) return hold('message-injection');
+        independent = true;
+      }
       if (independent) {
-        if (!opts.attachmentId || !['phishing', 'unclear'].includes(verdict.reason))
-          return { ...no, reason: verdict.reason };
-        // Mail authentication alone cannot clear suspected phishing. There is
-        // no owner-authenticated attachment review channel on this connection.
-        if (verdict.reason === 'phishing')
-          return { ...no, fileReason: 'message-withheld', details: ['review-required'] };
-        // A blocked multi-window read may have short-circuited before later
-        // windows were screened. Never treat a partial assessment as complete.
-        if (input.length > 48000 || !reviewEnvelope(message))
-          return { ...no, fileReason: 'message-withheld', details: ['review-required'] };
+        if (!reviewer) return hold('review-disabled');
+        if (input.length > 48000) return hold('review-limit');
+        if (!reviewEnvelope(message, spam)) return hold('review-authentication');
       }
       if (opts.attachmentId) {
-        if (spam || !pdfPolicy) throw Error();
+        if (!pdfPolicy) throw Error();
         stage = 'attachment';
         const result = await transferPdf({
           message,
@@ -247,6 +259,35 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
           policy: pdfPolicy,
           independent,
           injection,
+          assess: async (document, digest) => {
+            stage = 'attachment-review';
+            outcome = 'unused';
+            const { subject, from, sender, replyTo, body } = message;
+            const evidence = JSON.stringify({
+              email: { subject, from, sender, replyTo, body, decoded },
+              document,
+            });
+            if (evidence.length > 48000) throw failure('file-screening', ['review-limit']);
+            const decision = await cache(
+              [
+                'attachment-risk',
+                messageId,
+                before.changeKey,
+                before.parentFolderId,
+                input,
+                opts.attachmentId,
+                digest,
+                spam,
+              ],
+              () => assessAttachment(reviewer, evidence),
+              (value) => {
+                outcome = value;
+              }
+            );
+            if (decision.decision !== 'allow' || decision.reason !== 'none')
+              throw failure('file-screening', ['review-' + decision.reason]);
+            stage = 'attachment';
+          },
           revalidate: async () => {
             const after = await get(fieldsForRead);
             if (
@@ -254,8 +295,12 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
               after.id !== messageId ||
               after.changeKey !== before.changeKey ||
               after.parentFolderId !== before.parentFolderId ||
-              (independent && !reviewEnvelope(after)) ||
-              flagged(after, junk)
+              (independent &&
+                (!reviewEnvelope(after, spam) ||
+                  JSON.stringify(before.internetMessageHeaders) !==
+                    JSON.stringify(after.internetMessageHeaders))) ||
+              providerHold(after.internetMessageHeaders) ||
+              flagged(after, junk) !== spam
             )
               throw failure('revision');
           },

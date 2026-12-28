@@ -58,7 +58,13 @@ const firewall = createFirewall(
     env.GUARD_AI_PROVIDER,
     env.GUARD_EXCLUDE_TERMS,
   ]),
-  pdfPolicy
+  pdfPolicy,
+  pdfPolicy?.reviewModel &&
+    pdfPolicy.reviewModel === env.GUARD_AI_MODEL &&
+    (env.GUARD_AI_AUTH || 'chatgpt') === 'chatgpt' &&
+    (env.GUARD_AI_PROVIDER || 'openai') === 'openai'
+    ? runReader
+    : null
 );
 // Pin the reviewed read surface. New upstream routes require review before exposure.
 const other = new Set(

@@ -1,9 +1,10 @@
 import { failure, workerFailure } from './diagnostics.mjs';
+import { parseVerdict } from './verdict.mjs';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export function runReader(text, task = 'screen') {
-  if (task !== 'screen') return Promise.reject(Error());
+  if (!['screen', 'attachment-risk'].includes(task)) return Promise.reject(Error());
   const env = {};
   for (const key of [
     'GUARD_AI_MODEL',
@@ -21,13 +22,13 @@ export function runReader(text, task = 'screen') {
       (err, out) => {
         if (err) return reject(workerFailure(err));
         try {
-          resolve(JSON.parse(out));
+          resolve(parseVerdict(out));
         } catch {
           reject(failure('invalid-response'));
         }
       }
     );
     child.stdin.on('error', () => reject(Error()));
-    child.stdin.end(JSON.stringify({ text, task: 'screen' }));
+    child.stdin.end(JSON.stringify({ text, task }));
   });
 }

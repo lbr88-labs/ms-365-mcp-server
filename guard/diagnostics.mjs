@@ -15,6 +15,14 @@ const categories = new WeakMap();
 // Only internal failures may contribute fixed, non-content attachment diagnostics.
 const diagnostics = new WeakMap();
 const codes = new Set([
+  'review-format',
+  'review-link-cue',
+  'review-credential-or-payment',
+  'review-instruction',
+  'review-phishing',
+  'review-unclear',
+  'review-injection',
+  'review-limit',
   'kind-item',
   'kind-reference',
   'kind-unavailable',
@@ -86,6 +94,7 @@ const defaults = new Map([
   ['input', 'invalid-input'],
   ['cache', 'cache-error'],
   ['reader', 'worker'],
+  ['attachment-review', 'worker'],
   ['text', 'upstream'],
   ['revalidate', 'upstream'],
   ['attachment', 'withheld'],
