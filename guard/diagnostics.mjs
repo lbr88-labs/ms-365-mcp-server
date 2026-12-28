@@ -26,7 +26,7 @@ const codes = new Set([
   'name-length',
   'mime-missing',
   'mime-malformed',
-  'mime-generic',
+  'size-mismatch',
   'mime-other',
   'mime-parameters',
   'pdf-header',
