@@ -1,5 +1,6 @@
 import { transferPdf, attachmentTool } from './attachment.mjs';
-import { failure, reportFailure, attachmentReason } from './diagnostics.mjs';
+import { failure, reportFailure, attachmentReason, attachmentDetails } from './diagnostics.mjs';
+import { reviewEnvelope } from './attachment-review.mjs';
 import { randomUUID } from 'node:crypto';
 import { classify, verdictCache } from './verdict.mjs';
 import { parseFragment } from 'parse5';
@@ -215,7 +216,15 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
           if (result === 'shared') stage = 'reader';
         }
       );
-      if (verdict.decision !== 'allow') return { ...no, reason: verdict.reason };
+      const independent = verdict.decision !== 'allow';
+      if (independent) {
+        if (!opts.attachmentId || !['phishing', 'unclear'].includes(verdict.reason))
+          return { ...no, reason: verdict.reason };
+        // A blocked multi-window read may have short-circuited before later
+        // windows were screened. Never treat a partial assessment as complete.
+        if (input.length > 48000 || !reviewEnvelope(message))
+          return { ...no, fileReason: 'message-withheld', details: ['review-required'] };
+      }
       if (opts.attachmentId) {
         if (spam || !pdfPolicy) throw Error();
         stage = 'attachment';
@@ -224,6 +233,7 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
           attachmentId: opts.attachmentId,
           call,
           policy: pdfPolicy,
+          independent,
           injection,
           revalidate: async () => {
             const after = await get(fieldsForRead);
@@ -232,6 +242,7 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
               after.id !== messageId ||
               after.changeKey !== before.changeKey ||
               after.parentFolderId !== before.parentFolderId ||
+              (independent && !reviewEnvelope(after)) ||
               flagged(after, junk)
             )
               throw failure('revision');
@@ -266,7 +277,8 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
       );
     } catch (error) {
       reportFailure(stage, error, start, outcome);
-      if (opts.attachmentId) return { ...no, fileReason: attachmentReason(error, stage) };
+      if (opts.attachmentId)
+        return { ...no, fileReason: attachmentReason(error, stage), ...attachmentDetails(error) };
       return { ...no, reason: 'screening-unavailable' };
     }
   }
@@ -342,7 +354,12 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
       const result = await read(args.messageId, junk, { attachmentId: args.attachmentId });
       return typeof result.filePath === 'string'
         ? result
-        : { withheld: true, needsReview: true, reason: result.fileReason ?? 'message-withheld' };
+        : {
+            withheld: true,
+            needsReview: true,
+            reason: result.fileReason ?? 'message-withheld',
+            ...(result.details ? { details: result.details } : {}),
+          };
     }
     if (name === 'get-mail-message') return read(args.messageId, junk, { keys, warningToken });
     const bulk = name === 'read-mail-text';

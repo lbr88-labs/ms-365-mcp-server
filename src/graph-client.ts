@@ -229,11 +229,14 @@ const KEPT_ODATA_ANNOTATIONS = new Set(['nextLink', 'deltaLink', 'count']);
 // The OData annotations taken out of a response: all but the paging links and the count,
 // at any level. A nested collection keeps its own nextLink, and each list item read with
 // $expand=fields loses its fields@odata.context (#893).
-function isStrippedODataKey(key: string, value: unknown): boolean {
+function isStrippedODataKey(key: string, value: unknown, attachmentList: boolean): boolean {
   // The opt-in guard needs positive proof of a file attachment before reading bytes.
   if (
     key === '@odata.type' &&
-    value === '#microsoft.graph.fileAttachment' &&
+    (value === '#microsoft.graph.fileAttachment' ||
+      (attachmentList &&
+        (value === '#microsoft.graph.itemAttachment' ||
+          value === '#microsoft.graph.referenceAttachment'))) &&
     process.env.MS365_MCP_ATTACHMENT_FILE_TYPE === '1'
   )
     return false;
@@ -775,7 +778,14 @@ class GraphClient {
           : undefined;
       return this.withResponseMetadata(
         blobResponse ??
-          this.formatJsonResponse(data, options.rawResponse, options.excludeResponse, outputFormat),
+          this.formatJsonResponse(
+            data,
+            options.rawResponse,
+            options.excludeResponse,
+            outputFormat,
+            (options.method ?? 'GET').toUpperCase() === 'GET' &&
+              /^\/me\/messages\/[^/?]+\/attachments(?:\?|$)/.test(endpoint)
+          ),
         metadata
       );
     } catch (error) {
@@ -815,7 +825,8 @@ class GraphClient {
     data: unknown,
     rawResponse = false,
     excludeResponse = false,
-    outputFormat: 'json' | 'toon' = this.outputFormat
+    outputFormat: 'json' | 'toon' = this.outputFormat,
+    attachmentList = false
   ): McpResponse {
     // If excludeResponse is true, only return success indication
     if (excludeResponse) {
@@ -858,7 +869,7 @@ class GraphClient {
       const removeODataProps = (obj: Record<string, unknown>): void => {
         if (typeof obj === 'object' && obj !== null) {
           Object.keys(obj).forEach((key) => {
-            if (isStrippedODataKey(key, obj[key])) {
+            if (isStrippedODataKey(key, obj[key], attachmentList)) {
               delete obj[key];
             } else if (typeof obj[key] === 'object') {
               removeODataProps(obj[key] as Record<string, unknown>);
@@ -892,7 +903,7 @@ class GraphClient {
     const removeODataProps = (obj: Record<string, unknown>): void => {
       if (typeof obj === 'object' && obj !== null) {
         Object.keys(obj).forEach((key) => {
-          if (isStrippedODataKey(key, obj[key])) {
+          if (isStrippedODataKey(key, obj[key], attachmentList)) {
             delete obj[key];
           } else if (typeof obj[key] === 'object') {
             removeODataProps(obj[key] as Record<string, unknown>);

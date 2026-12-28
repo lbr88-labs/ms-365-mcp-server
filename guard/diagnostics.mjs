@@ -8,9 +8,47 @@ const readerFailures = new Map([
   [24, 'invalid-response'],
 ]);
 const categories = new WeakMap();
-export function failure(category) {
+// Only internal failures may contribute fixed, non-content attachment diagnostics.
+const diagnostics = new WeakMap();
+const codes = new Set([
+  'kind-item',
+  'kind-reference',
+  'kind-unavailable',
+  'inline-missing',
+  'inline-invalid',
+  'size-missing',
+  'size-invalid',
+  'size-nonpositive',
+  'name-missing',
+  'name-invalid',
+  'name-unsafe',
+  'name-extension',
+  'name-length',
+  'mime-missing',
+  'mime-malformed',
+  'mime-generic',
+  'mime-other',
+  'mime-parameters',
+  'pdf-header',
+  'pdf-eof',
+  'pdf-reader',
+  'pdf-pages',
+  'pdf-objects',
+  'pdf-text',
+  'pdf-output',
+  'metadata-limit',
+  'lookup-missing',
+  'lookup-duplicate',
+]);
+export function attachmentDetails(error) {
+  const details = diagnostics.get(error);
+  return details ? { details } : {};
+}
+export function failure(category, details = []) {
   const error = new Error(category === 'credentials' ? 'Sign in failed' : category);
   categories.set(error, category);
+  const safe = details.filter((code) => codes.has(code));
+  if (safe.length) diagnostics.set(error, safe);
   return error;
 }
 export function exitCode(error) {
