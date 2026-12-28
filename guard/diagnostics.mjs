@@ -26,7 +26,7 @@ const codes = new Set([
   'name-length',
   'mime-missing',
   'mime-malformed',
-  'size-mismatch',
+  'transfer-integrity',
   'mime-other',
   'mime-parameters',
   'pdf-header',
@@ -105,13 +105,20 @@ const allowed = new Set([
 ]);
 const outcomes = new Set(['unused', 'miss', 'memory', 'disk', 'shared', 'error']);
 
+// The caller needs a bounded cause even when no stderr history is retained.
+export function screeningDetails(stage, error) {
+  const category = categories.get(error);
+  const label = allowed.has(category) ? category : (defaults.get(stage) ?? 'unknown');
+  return [defaults.has(stage) ? stage : 'unknown', label];
+}
+
 export function reportFailure(stage, error, start, cache) {
   try {
-    const category = categories.get(error);
+    const [phase, category] = screeningDetails(stage, error);
     console.error(
       JSON.stringify({
-        stage: defaults.has(stage) ? stage : 'unknown',
-        category: allowed.has(category) ? category : (defaults.get(stage) ?? 'unknown'),
+        stage: phase,
+        category,
         elapsedMs: Math.round(performance.now() - start),
         cache: outcomes.has(cache) ? cache : 'unknown',
       })

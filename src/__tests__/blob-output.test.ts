@@ -1,4 +1,5 @@
 import http from 'http';
+import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import GraphClient from '../graph-client.js';
@@ -123,5 +124,54 @@ describe('redirects that leave the Graph origin', () => {
     );
     expect(await res.text()).toBe('bytes');
     expect(seen).toBeUndefined();
+  });
+});
+
+describe('private attachment transfer proof', () => {
+  const path = '/me/messages/m/attachments/a/$value';
+  beforeEach(() => {
+    vi.stubEnv('MS365_MCP_ATTACHMENT_FILE_TYPE', '1');
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.clearAllMocks();
+  });
+  it('measures complete decoded responses, including chunked and compressed transport', async () => {
+    for (const headers of [
+      new Headers(),
+      new Headers({ 'content-length': String(pdf.length) }),
+      new Headers({ 'content-encoding': 'gzip', 'content-length': '7' }),
+    ]) {
+      fetchMock.mockResolvedValueOnce(new Response(pdf, { headers }));
+      const r = await client().graphRequest(path, opts);
+      expect(r._meta).toMatchObject({
+        http_status: 200,
+        response_bytes: pdf.length,
+        guard_sha256: createHash('sha256').update(pdf).digest('hex'),
+      });
+      expect(r.content).toHaveLength(2);
+    }
+    fetchMock.mockResolvedValueOnce(new Response(pdf));
+    expect((await client().graphRequest('/x/$value', opts))._meta).not.toHaveProperty(
+      'guard_sha256'
+    );
+  });
+  it('withholds partial, inconsistent, malformed and empty attachment transfers', async () => {
+    for (const response of [
+      new Response(pdf, { status: 206 }),
+      new Response(pdf, { headers: { 'content-range': 'bytes 0-5/100' } }),
+      new Response(pdf, { headers: { 'content-length': String(pdf.length + 1) } }),
+      new Response(pdf, { headers: { 'content-length': '3' } }),
+      new Response(pdf, { headers: { 'content-length': 'invalid' } }),
+      new Response(pdf, { headers: { 'content-encoding': 'unknown' } }),
+      new Response(Buffer.alloc(1025)),
+      new Response(null),
+    ]) {
+      fetchMock.mockResolvedValueOnce(response);
+      const r = await client().graphRequest(path, opts);
+      expect(r.isError).toBe(true);
+      expect(r.content).toHaveLength(1);
+      expect(r._meta?.guard_sha256).toBeUndefined();
+    }
   });
 });

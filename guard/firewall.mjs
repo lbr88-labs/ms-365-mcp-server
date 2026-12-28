@@ -1,5 +1,11 @@
 import { transferPdf, attachmentTool } from './attachment.mjs';
-import { failure, reportFailure, attachmentReason, attachmentDetails } from './diagnostics.mjs';
+import {
+  failure,
+  reportFailure,
+  attachmentReason,
+  attachmentDetails,
+  screeningDetails,
+} from './diagnostics.mjs';
 import { reviewEnvelope } from './attachment-review.mjs';
 import { randomUUID } from 'node:crypto';
 import { classify, verdictCache } from './verdict.mjs';
@@ -277,9 +283,17 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
       );
     } catch (error) {
       reportFailure(stage, error, start, outcome);
-      if (opts.attachmentId)
-        return { ...no, fileReason: attachmentReason(error, stage), ...attachmentDetails(error) };
-      return { ...no, reason: 'screening-unavailable' };
+      if (opts.attachmentId) {
+        const fileReason = attachmentReason(error, stage);
+        return {
+          ...no,
+          fileReason,
+          ...(fileReason === 'screening-unavailable'
+            ? { details: screeningDetails(stage, error) }
+            : attachmentDetails(error)),
+        };
+      }
+      return { ...no, reason: 'screening-unavailable', details: screeningDetails(stage, error) };
     }
   }
   return async (name, args = {}) => {

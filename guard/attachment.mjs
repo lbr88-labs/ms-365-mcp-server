@@ -259,8 +259,14 @@ export async function transferPdf({
     throw failure('attachment-unavailable');
   const pdf = Buffer.from(blob.blob, 'base64');
   if (!pdf.length || pdf.length > max || pdf.toString('base64') !== blob.blob) throw Error();
-  if (candidate === 'generic' && pdf.length !== a.size)
-    throw failure('attachment-unavailable', ['size-mismatch']);
+  // Exchange attachment properties can include storage overhead. Keep the
+  // metadata bound, but verify the file against the actual Graph response.
+  if (
+    blob.transfer?.http_status !== 200 ||
+    blob.transfer.response_bytes !== pdf.length ||
+    blob.transfer.guard_sha256 !== createHash('sha256').update(pdf).digest('hex')
+  )
+    throw failure('attachment-unavailable', ['transfer-integrity']);
   // A generic label grants only an inspection. Never publish pre-parser bytes.
   const [text, extra] = await extract(pdf, policy, independent);
   if (typeof text !== 'string' || typeof extra !== 'string') throw Error();
