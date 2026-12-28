@@ -2,7 +2,7 @@ import { deflateSync } from 'node:zlib';
 export function syntheticPdf(
   text = 'Invoice 123 Total DKK 123.00',
   extra = '',
-  { cmap = false, inline = false } = {}
+  { cmap = false, inline = false, pageExtra = '', title = '', blank = false } = {}
 ) {
   let s = '%PDF-1.4\n';
   const offsets = [];
@@ -12,15 +12,25 @@ export function syntheticPdf(
   const stream = deflateSync(
     Buffer.from(image + 'BT /F1 12 Tf 10 100 Td (' + text + ') Tj ET\n')
   ).toString('latin1');
+  const next = cmap ? 7 : 6;
+  const info = next + Number(blank);
   for (const obj of [
     '<< /Type /Catalog /Pages 2 0 R ' + extra + ' >>',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R' +
+      (blank ? ' ' + next + ' 0 R' : '') +
+      '] /Count ' +
+      (blank ? 2 : 1) +
+      ' >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R ' +
+      pageExtra +
+      ' >>',
     '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica ' +
       (cmap ? '/ToUnicode 6 0 R ' : '') +
       '>>',
     '<< /Filter /FlateDecode /Length ' + stream.length + ' >>\nstream\n' + stream + '\nendstream',
     ...(cmap ? ['<< /Length ' + map.length + ' >>\nstream\n' + map + 'endstream'] : []),
+    ...(blank ? ['<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << >> >>'] : []),
+    ...(title ? ['<< /Title (' + title + ') >>'] : []),
   ]) {
     offsets.push(s.length);
     s += offsets.length + ' 0 obj\n' + obj + '\nendobj\n';
@@ -32,7 +42,9 @@ export function syntheticPdf(
     s +
       'trailer\n<< /Size ' +
       (offsets.length + 1) +
-      ' /Root 1 0 R >>\nstartxref\n' +
+      ' /Root 1 0 R ' +
+      (title ? '/Info ' + info + ' 0 R' : '') +
+      ' >>\nstartxref\n' +
       pos +
       '\n%%EOF\n',
     'latin1'

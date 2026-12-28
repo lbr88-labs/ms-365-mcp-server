@@ -17,7 +17,8 @@ import pypdf.filters
 # These helpers are otherwise loaded lazily while parsing untrusted streams.
 import pypdf.generic._image_inline
 import pypdf._codecs._codecs
-from pypdf.generic import IndirectObject
+from pypdf.generic import (IndirectObject, NameObject, DictionaryObject,
+                           NumberObject, FloatObject, NullObject, ArrayObject)
 
 if pypdf.__version__ != '7.4.2':
     raise RuntimeError()
@@ -53,6 +54,59 @@ def isolate():
     if lib.seccomp_load(ctx):
         raise RuntimeError()
 
+# Only an explicit local page destination can be a passive opening view.
+# Reject named destinations, action dictionaries and non-page references.
+def local_view(view, page_refs):
+    if not isinstance(view, ArrayObject) or not 2 <= len(view) <= 6:
+        return False
+    page, mode = view[:2]
+    if not isinstance(page, IndirectObject) or (page.idnum, page.generation) not in page_refs:
+        return False
+    counts = {'/Fit': 0, '/FitB': 0, '/FitH': 1, '/FitV': 1, '/FitBH': 1,
+              '/FitBV': 1, '/XYZ': 3, '/FitR': 4}
+    if not isinstance(mode, NameObject) or counts.get(mode) != len(view) - 2:
+        return False
+    return all((isinstance(n, NullObject) and mode != '/FitR') or
+               (isinstance(n, (NumberObject, FloatObject)) and abs(n) <= 10000000)
+               for n in view[2:])
+
+def annotation_flags(item):
+    # /F is also an external file reference in other dictionaries and streams.
+    # Restrict the exception to ordinary annotations with integer flag bits.
+    kind = item.get('/Subtype')
+    rect = item.get('/Rect')
+    flags = item.get('/F')
+    return (type(item) is DictionaryObject and
+            ('/Type' not in item or (isinstance(item.get('/Type'), NameObject) and
+                                     item.get('/Type') == '/Annot')) and
+            isinstance(kind, NameObject) and
+            kind in ('/Text', '/Highlight', '/Underline', '/StrikeOut', '/Link', '/Stamp',
+                     '/Square', '/Circle', '/Line', '/FreeText', '/Ink', '/Squiggly') and
+            isinstance(rect, ArrayObject) and len(rect) == 4 and
+            all(isinstance(n, (NumberObject, FloatObject)) for n in rect) and
+            isinstance(flags, NumberObject) and 0 <= flags <= 1023 and
+            not any(key in item for key in ('/S', '/A', '/AA', '/Next', '/FS', '/EF')))
+
+def layout_attributes(item):
+    # In tagged documents /S is a structural role and /A can be a set of
+    # layout attributes. Only numeric formatting attributes are passive here.
+    role = item.get('/S')
+    attrs = item.get('/A')
+    if not (type(item) is DictionaryObject and isinstance(item.get('/Type'), NameObject)
+            and item.get('/Type') == '/StructElem' and isinstance(role, NameObject)
+            and role in ('/P', '/Span', '/Table', '/TR', '/TD', '/TH', '/Document', '/Div', '/Sect')
+            and type(attrs) is DictionaryObject and isinstance(attrs.get('/O'), NameObject)
+            and attrs.get('/O') in ('/Layout', '/Table')):
+        return False
+    numeric = {'/SpaceBefore', '/SpaceAfter', '/StartIndent', '/EndIndent', '/TextIndent',
+               '/RowSpan', '/ColSpan', '/Width', '/Height'}
+    return all(k in numeric and isinstance(v, (NumberObject, FloatObject)) and abs(v) <= 10000000
+               for k, v in attrs.items() if k != '/O')
+
+def empty_form(form):
+    return (type(form) is DictionaryObject and set(form) == {'/Fields'} and
+            isinstance(form.get('/Fields'), ArrayObject) and len(form['/Fields']) == 0)
+
 def inspect(data):
     global phase
     if not re.match(rb'%PDF-(?:1\.[0-7]|2\.0)[\r\n]', data):
@@ -62,15 +116,20 @@ def inspect(data):
     # A strict reader can still accept two concatenated PDFs or a second
     # startxref pointing back to an earlier document. Reject extra end markers.
     if data.count(b'%%EOF') != 1:
-        os._exit(31)
+        os._exit(42)
     phase = 37
     pdf = pypdf.PdfReader(io.BytesIO(data), strict=True)
-    if pdf.is_encrypted or '/Prev' in pdf.trailer:
-        os._exit(31)
+    if pdf.is_encrypted:
+        os._exit(43)
+    if '/Prev' in pdf.trailer:
+        os._exit(42)
     phase = 38
     if not 1 <= len(pdf.pages) <= 24:
         os._exit(32)
     phase = 39
+    catalog = pdf.trailer['/Root']
+    page_refs = {(page.indirect_reference.idnum, page.indirect_reference.generation)
+                 for page in pdf.pages if page.indirect_reference is not None}
     forbidden = set('/OpenAction /AA /JS /JavaScript /Launch /EmbeddedFile /EmbeddedFiles /EF /Filespec /RichMedia /XFA /AcroForm /SubmitForm /ImportData /GoToR /GoToE /Sound /Movie /3D /URI /Rendition /FileAttachment /Collection /Encrypt /Action /OCProperties /F /FFilter /FDecodeParms'.split())
     review = len(sys.argv) > 2 and sys.argv[2] == 'review'
     if review:
@@ -88,16 +147,37 @@ def inspect(data):
                 seen.add(key)
                 stack.append(item.get_object())
         elif isinstance(item, dict):
-            if forbidden.intersection(item) or ('/S' in item and '/A' in item):
-                os._exit(31)
+            blocked = forbidden.intersection(item)
+            if not review:
+                if '/F' in blocked and annotation_flags(item):
+                    blocked.remove('/F')
+                if item is catalog:
+                    if '/OpenAction' in blocked and local_view(item['/OpenAction'], page_refs):
+                        blocked.remove('/OpenAction')
+                    if '/AcroForm' in blocked and empty_form(item['/AcroForm']):
+                        blocked.remove('/AcroForm')
+            if blocked or ('/S' in item and '/A' in item and (review or not layout_attributes(item))):
+                if '/URI' in blocked:
+                    os._exit(44)
+                if blocked.intersection(('/JS', '/JavaScript', '/OpenAction', '/AA', '/Launch', '/Action')):
+                    os._exit(45)
+                if blocked.intersection(('/EmbeddedFile', '/Filespec', '/EmbeddedFiles', '/EF', '/F', '/FileAttachment')):
+                    os._exit(46)
+                if blocked.intersection(('/AcroForm', '/XFA', '/SubmitForm', '/ImportData')):
+                    os._exit(47)
+                os._exit(48 if review else 49)
             stack.extend(item.values())
         elif isinstance(item, list):
             stack.extend(item)
-        elif isinstance(item, str):
+        elif isinstance(item, NameObject):
             if item in forbidden:
-                os._exit(31)
-            if not item.startswith('/'):
-                strings.append(item)
+                os._exit(44 if item == '/URI' else 49)
+        elif isinstance(item, str):
+            if review and item in forbidden:
+                os._exit(48)
+            # A literal such as (/URI) is data, never an action name. Include
+            # even slash-prefixed literals in exclusion and injection screening.
+            strings.append(item)
     else:
         raise ValueError()
     phase = 40
@@ -107,10 +187,20 @@ def inspect(data):
         for page in pdf.pages:
             for operands, op in page.get_contents().operations:
                 if op in (b'INLINE IMAGE', b'Do', b'sh') or (op == b'Tr' and operands != [0]):
-                    os._exit(31)
+                    os._exit(48)
     pages = [page.extract_text() for page in pdf.pages]
-    if any(not page.strip() for page in pages):
+    if not any(text.strip() for text in pages):
         os._exit(33)
+    for page, page_text in zip(pdf.pages, pages):
+        if page_text.strip():
+            continue
+        # A truly blank separator page has no drawing or text operations.
+        # Scans, vector outlines, annotations and incomplete reads stay held.
+        if review or '/Annots' in page:
+            os._exit(33)
+        contents = page.get_contents()
+        if contents is not None and contents.operations:
+            os._exit(33)
     phase = 41
     text = '\n'.join(pages)
     extra = '\n'.join(strings)

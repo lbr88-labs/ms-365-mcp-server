@@ -64,6 +64,16 @@ const parserReasons = new Map([
   [33, 'no-readable-text'],
   [34, 'pdf-parse-failed'],
 ]);
+const policyStages = new Map([
+  [42, 'pdf-revisions'],
+  [43, 'pdf-encrypted'],
+  [44, 'pdf-external-link'],
+  [45, 'pdf-action'],
+  [46, 'pdf-file-reference'],
+  [47, 'pdf-form'],
+  [48, 'pdf-review-restriction'],
+  [49, 'pdf-restricted-object'],
+]);
 const parseStages = new Map([
   [35, 'pdf-header'],
   [36, 'pdf-eof'],
@@ -80,6 +90,8 @@ function extract(pdf, policy, independent) {
       ['-ISB', worker, policy.parser, ...(independent ? ['review'] : [])],
       { cwd: '/', env: {}, timeout: 6500, killSignal: 'SIGKILL', maxBuffer: 800000 },
       (err, out, stderr) => {
+        if (policyStages.has(err?.code))
+          return reject(failure('pdf-policy', [policyStages.get(err.code)]));
         if (parseStages.has(err?.code))
           return reject(failure('pdf-parse-failed', [parseStages.get(err.code)]));
         if (err || stderr)
@@ -144,11 +156,23 @@ const normalize = (s) =>
     .toLowerCase();
 // The media type may carry MIME parameters. Consume the entire value so a second
 // type, control characters or a malformed parameter cannot masquerade as a PDF.
-function candidateType(value, filename) {
+const mediaTypes = new Set([
+  'application/pdf',
+  'application/octet-stream',
+  'application/x-pdf',
+  'binary/octet-stream',
+]);
+function candidateType(value, filename, independent) {
+  // A missing label may only nominate a file for inspection on allowed mail.
+  // The actual name, file kind, transfer, bytes and structure are still required.
+  if (!independent && (value == null || value === '')) return 'generic';
   if (typeof value !== 'string' || value.length > 4096 || /[\r\n]/u.test(value)) return false;
-  const type = /^[ \t]*application\/(pdf|octet-stream)[ \t]*/i.exec(value);
-  if (!type) return false;
-  const generic = type[1].toLowerCase() === 'octet-stream';
+  const type = /^[ \t]*([^; \t]+)[ \t]*/.exec(value);
+  const base = type?.[1].toLowerCase();
+  if (!mediaTypes.has(base)) return false;
+  if (independent && base !== 'application/pdf' && base !== 'application/octet-stream')
+    return false;
+  const generic = base !== 'application/pdf';
   const parameter =
     /;[ \t]*([!#$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*=[ \t]*([!#$%&'*+.^_`|~0-9A-Za-z-]+|"(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\[\x20-\x7e])*")[ \t]*/y;
   const names = new Set();
@@ -159,8 +183,18 @@ function candidateType(value, filename) {
     const name = match[1].toLowerCase();
     if (names.has(name)) return false;
     if (generic) {
-      // Do not infer a filename from encoded continuations or ambiguous hints.
-      if (/^(?:name|filename)\*/.test(name)) return false;
+      // A single UTF-8 extended parameter must agree with the Graph name.
+      // Never join continuations or use a header as a path.
+      if (/^(?:name|filename)\*/.test(name)) {
+        if (independent || !/^(?:name|filename)\*$/.test(name)) return false;
+        const encoded = /^utf-8''([a-z0-9!#$&+.^_`|~%-]+)$/i.exec(match[2]);
+        if (!encoded) return false;
+        try {
+          if (decodeURIComponent(encoded[1]) !== filename) return false;
+        } catch {
+          return false;
+        }
+      }
       if (name === 'name' || name === 'filename') {
         const raw = match[2];
         const hint = raw.startsWith('"') ? raw.slice(1, -1).replace(/\\(.)/g, '$1') : raw;
@@ -199,8 +233,7 @@ function metadataIssues(a, candidate) {
         .split(';', 1)[0]
         .replace(/^[ \t]+|[ \t]+$/g, '')
         .toLowerCase();
-      if (base === 'application/pdf' || base === 'application/octet-stream')
-        issues.push('mime-parameters');
+      if (mediaTypes.has(base)) issues.push('mime-parameters');
       else if (/^[!#$%&'*+.^_`|~0-9a-z-]+\/[!#$%&'*+.^_`|~0-9a-z-]+$/.test(base))
         issues.push('mime-other');
       else issues.push('mime-malformed');
@@ -245,20 +278,24 @@ export async function transferPdf({
   if (found.length !== 1)
     throw failure('attachment-unavailable', [found.length ? 'lookup-duplicate' : 'lookup-missing']);
   if (a.size > max) throw failure('size-limit', ['metadata-limit']);
-  const candidate = candidateType(a.contentType, a.name);
+  const candidate = candidateType(a.contentType, a.name, independent);
   const issues = metadataIssues(a, candidate);
   if (issues.length) throw failure('unsupported-file', issues);
   inspect(a.name);
-  if (a.contentType.includes(';')) inspect(a.contentType);
+  if (a.contentType?.includes(';')) inspect(a.contentType);
   const blob = await call('get-mail-attachment-content', { messageId, attachmentId });
   if (
-    !['application/pdf', 'application/octet-stream'].includes(blob.mimeType?.toLowerCase()) ||
-    typeof blob.blob !== 'string' ||
-    blob.blob.length > Math.ceil(max / 3) * 4
+    typeof blob?.mimeType !== 'string' ||
+    !mediaTypes.has(blob.mimeType.toLowerCase()) ||
+    (independent &&
+      !['application/pdf', 'application/octet-stream'].includes(blob.mimeType.toLowerCase()))
   )
-    throw failure('attachment-unavailable');
+    throw failure('attachment-unavailable', ['transfer-mime']);
+  if (typeof blob.blob !== 'string' || blob.blob.length > Math.ceil(max / 3) * 4)
+    throw failure('attachment-unavailable', ['transfer-encoding']);
   const pdf = Buffer.from(blob.blob, 'base64');
-  if (!pdf.length || pdf.length > max || pdf.toString('base64') !== blob.blob) throw Error();
+  if (!pdf.length || pdf.length > max || pdf.toString('base64') !== blob.blob)
+    throw failure('attachment-unavailable', ['transfer-encoding']);
   // Exchange attachment properties can include storage overhead. Keep the
   // metadata bound, but verify the file against the actual Graph response.
   if (
