@@ -133,46 +133,53 @@ def layout_attributes(item):
     return all(k in numeric and isinstance(v, (NumberObject, FloatObject)) and abs(v) <= 10000000
                for k, v in attrs.items() if k != '/O')
 
-def empty_form(form):
+# Fixed worker statuses for the existing form veto. Only zero permits
+# removing /AcroForm from the blocked set. No extra object dereferences.
+FORM_DYNAMIC, FORM_STRUCTURE, FORM_SETTINGS, FORM_APPEARANCE, FORM_RESOURCES = range(54, 59)
+
+
+def form_hold(form):
     # No interactive fields, signatures, generated appearances or scripts.
+    if type(form) is DictionaryObject and any(k in form for k in ('/XFA', '/SubmitForm', '/ImportData')):
+        return FORM_DYNAMIC
     if (type(form) is not DictionaryObject or '/Fields' not in form or
             set(form) - {'/Fields', '/CO', '/NeedAppearances', '/SigFlags', '/DA', '/DR'}):
-        return False
+        return FORM_STRUCTURE
     for key in ('/Fields', '/CO'):
         if key in form and (type(form[key]) is not ArrayObject or len(form[key])):
-            return False
+            return FORM_STRUCTURE if key == '/Fields' else FORM_SETTINGS
     if '/NeedAppearances' in form and (type(form['/NeedAppearances']) is not BooleanObject
                                        or form['/NeedAppearances'].value is not False):
-        return False
+        return FORM_SETTINGS
     if '/SigFlags' in form and (type(form['/SigFlags']) is not NumberObject or form['/SigFlags'] != 0):
-        return False
+        return FORM_SETTINGS
     if '/DA' in form:
         appearance = form['/DA']
         # Only a font selection and optional gray, RGB or CMYK color. No free-form operators.
         if type(appearance) is not TextStringObject or len(appearance) > 160:
-            return False
+            return FORM_APPEARANCE
         parts = appearance.split()
         if (len(parts) not in (3, 5, 7, 8) or not re.fullmatch(r'/[A-Za-z0-9_-]{1,48}', parts[0])
                 or not re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{1,4})?', parts[1]) or parts[2] != 'Tf'):
-            return False
+            return FORM_APPEARANCE
         if len(parts) > 3 and (parts[-1] != {5: 'g', 7: 'rg', 8: 'k'}[len(parts)] or
                 not all(re.fullmatch(r'(?:0|0?\.[0-9]{1,4}|1(?:\.0{1,4})?)', n)
                         for n in parts[3:-1])):
-            return False
+            return FORM_APPEARANCE
     if '/DR' in form:
         defaults = form['/DR']
         if type(defaults) is not DictionaryObject or set(defaults) - {'/Font'}:
-            return False
+            return FORM_RESOURCES
         if '/Font' in defaults:
             fonts = defaults['/Font']
             if type(fonts) is not DictionaryObject or len(fonts) > 32:
-                return False
+                return FORM_RESOURCES
             for key in fonts:
                 font = fonts[key]
                 if (type(font) is not DictionaryObject or type(font.get('/Type')) is not NameObject
                         or font['/Type'] != '/Font'):
-                    return False
-    return True
+                    return FORM_RESOURCES
+    return 0
 
 
 def classic_line(stream, data):
@@ -421,6 +428,7 @@ def inspect(data):
                 stack.append(item.get_object())
         elif isinstance(item, dict):
             blocked = forbidden.intersection(item)
+            form_status = 47  # No ordinary catalog exception in this context.
             if multiple and not linear and (item.get('/Type') == '/Sig' or
                     any(key in item for key in ('/ByteRange', '/Perms', '/AcroForm'))):
                 os._exit(42)
@@ -449,8 +457,10 @@ def inspect(data):
                         blocked.remove('/URI')
                     if '/OpenAction' in blocked and local_view(item['/OpenAction'], page_refs):
                         blocked.remove('/OpenAction')
-                    if '/AcroForm' in blocked and empty_form(item['/AcroForm']):
-                        blocked.remove('/AcroForm')
+                    if '/AcroForm' in blocked:
+                        form_status = form_hold(item['/AcroForm'])
+                        if form_status == 0:
+                            blocked.remove('/AcroForm')
             if blocked or ('/S' in item and '/A' in item and (review or not layout_attributes(item))):
                 if '/URI' in blocked:
                     if item.get('/S') == '/URI':
@@ -467,8 +477,10 @@ def inspect(data):
                     os._exit(45)
                 if blocked.intersection(('/Filespec', '/F')):
                     os._exit(46)
-                if blocked.intersection(('/AcroForm', '/XFA', '/SubmitForm', '/ImportData')):
-                    os._exit(47)
+                if blocked.intersection(('/XFA', '/SubmitForm', '/ImportData')):
+                    os._exit(FORM_DYNAMIC)
+                if '/AcroForm' in blocked:
+                    os._exit(form_status)
                 os._exit(48 if review else 49)
             stack.extend(item.values())
         elif isinstance(item, list):

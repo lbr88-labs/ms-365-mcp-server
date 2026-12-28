@@ -23,6 +23,26 @@ export function linkAuthentication(message) {
   return envelopeStatus(message, false, true);
 }
 
+const isIngress = (h) =>
+  h.name.toLowerCase() === 'received' &&
+  /\bby\s+[a-z0-9-]+(?:\.[a-z0-9-]+)*\.mail\.protection\.outlook\.com\s/i.test(h.value);
+
+// Diagnostic only, after the position veto. Never read a result value or
+// choose a different ingress to authorize an attachment.
+export function untrustedPosition(headers) {
+  const ingress = headers.findIndex(isIngress);
+  const result = headers.findIndex((h) => h.name.toLowerCase() === 'authentication-results');
+  let intervening = false;
+  for (let i = ingress + 1; i < headers.length; i++) {
+    const h = headers[i];
+    if (h.name.toLowerCase() !== 'received') continue;
+    if (typeof h.value === 'string' && isIngress(h)) return 'position-multiple-ingress';
+    if (i < result) intervening = true;
+  }
+  if (intervening) return 'position-prior-hop';
+  return result === ingress + 1 ? 'position-adjacent' : 'position-same-hop';
+}
+
 // Report the first unmet requirement. Only receiver-side, unambiguous method
 // verdicts may be labelled failures. Never include a header value in a result.
 function envelopeStatus(message, spam, linked) {
@@ -58,11 +78,7 @@ function envelopeStatus(message, spam, linked) {
     return 'auth-from-mismatch';
   // Accept one receiver-side verdict above the first Exchange Online ingress
   // hop. Sender-supplied lookalikes below ingress and duplicates fail closed.
-  const ingress = headers.findIndex(
-    (h) =>
-      h.name.toLowerCase() === 'received' &&
-      /\bby\s+[a-z0-9-]+(?:\.[a-z0-9-]+)*\.mail\.protection\.outlook\.com\s/i.test(h.value)
-  );
+  const ingress = headers.findIndex(isIngress);
   if (ingress < 0) return 'auth-ingress-missing';
   const hops = positions('received').filter((i) => i < ingress);
   if (

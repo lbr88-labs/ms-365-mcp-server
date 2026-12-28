@@ -16,7 +16,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { inbound, syntheticPdf, linkedPdf, updatedPdf } from './attachment-fixture.mjs';
-import { linkAuthentication, reviewEnvelope } from './attachment-review.mjs';
+import { linkAuthentication, reviewEnvelope, untrustedPosition } from './attachment-review.mjs';
 import { failure, attachmentDetails } from './diagnostics.mjs';
 import { createFirewall } from './firewall.mjs';
 import { attachmentTool, config } from './attachment.mjs';
@@ -784,7 +784,6 @@ test(
       ['/OpenAction [3 0 R /XYZ null 0 << /JS (test) >>]', {}, 'pdf-action'],
       ['/OpenAction << /S /JavaScript /JS (test) >>', {}, 'pdf-action'],
       ['/OpenAction [3 0 R /Fit] /AA << /O << /S /Launch >> >>', {}, 'pdf-action'],
-      ['/AcroForm << /Fields [] /XFA (test) >>', {}, 'pdf-form'],
       ['/AcroForm << /Fields [3 0 R] >>', {}, 'pdf-form-fields'],
       ['/F (external.pdf)', {}, 'pdf-file-reference'],
       ['/F 4', {}, 'pdf-file-reference'],
@@ -1226,7 +1225,7 @@ test(
       const r = await make({
         pdf: syntheticPdf('Guide', '/AcroForm << /Fields [] /DA (' + da + ') >>'),
       })(attachmentTool.name, request);
-      assert.deepEqual(r.details, ['pdf-form']);
+      assert.deepEqual(r.details, ['pdf-form', 'form-appearance']);
     }
   }
 );
@@ -1288,3 +1287,79 @@ test('link authentication holds distinguish failed methods, absent evidence and 
   assert.equal(linkAuthentication(m), 'authenticated');
   assert.equal(reviewEnvelope(m, true), false);
 });
+
+test('position details preserve the .20 veto without interpreting a below-ingress result', () => {
+  const [internal, auth, ingress, ...tail] = inbound().internetMessageHeaders;
+  const other = { name: 'X-Test', value: 'synthetic-canary' };
+  const relay = {
+    name: 'Received',
+    value: 'from sender.example.org by relay.example.net with SMTP',
+  };
+  for (const [code, between, after] of [
+    ['position-adjacent', [], []],
+    ['position-same-hop', [other], []],
+    ['position-prior-hop', [other, relay], []],
+    ['position-multiple-ingress', [], [ingress]],
+    ['position-multiple-ingress', [ingress, relay], []],
+  ]) {
+    for (const value of [auth.value, 'mx.microsoft.com; ' + auth.value, 'spf=fail', '']) {
+      const internetMessageHeaders = [
+        internal,
+        ingress,
+        ...between,
+        { ...auth, value },
+        ...after,
+        ...tail,
+      ];
+      const message = { ...inbound(), internetMessageHeaders };
+      assert.equal(linkAuthentication(message), 'auth-result-untrusted');
+      assert.equal(reviewEnvelope(message, true), false);
+      assert.equal(untrustedPosition(internetMessageHeaders), code);
+      assert.deepEqual(attachmentDetails(failure('pdf-policy', [code, other.value])), {
+        details: [code],
+      });
+    }
+  }
+  const unreadable = {
+    name: 'Authentication-Results',
+    get value() {
+      throw Error('must not inspect');
+    },
+  };
+  const h = [internal, ingress, unreadable, ...tail];
+  assert.equal(
+    linkAuthentication({ ...inbound(), internetMessageHeaders: h }),
+    'auth-result-untrusted'
+  );
+  assert.equal(untrustedPosition(h), 'position-adjacent');
+});
+
+test(
+  'form diagnostics retain .20 holds, precedence and private delivery boundaries',
+  { skip: !process.env.TEST_PDF_PARSER },
+  async (t) => {
+    const { make, directory } = context(t);
+    for (const [extra, details] of [
+      ['/AcroForm << /Fields [] /XFA (synthetic-canary) >>', ['pdf-form', 'form-dynamic']],
+      ['/SubmitForm (synthetic-canary)', ['pdf-form', 'form-dynamic']],
+      ['/ImportData (synthetic-canary)', ['pdf-form', 'form-dynamic']],
+      ['/AcroForm << >>', ['pdf-form', 'form-structure']],
+      ['/AcroForm << /Fields [] /Unknown 0 >>', ['pdf-form', 'form-structure']],
+      ['/AcroForm << /Fields [] /CO [3 0 R] >>', ['pdf-form', 'form-settings']],
+      ['/AcroForm << /Fields [] /NeedAppearances true >>', ['pdf-form', 'form-settings']],
+      ['/AcroForm << /Fields [] /SigFlags 3 >>', ['pdf-form', 'form-settings']],
+      ['/AcroForm << /Fields [] /DA (synthetic-canary) >>', ['pdf-form', 'form-appearance']],
+      [
+        '/AcroForm << /Fields [] /DR << /Font << /F1 3 0 R >> >> >>',
+        ['pdf-form', 'form-resources'],
+      ],
+      ['/AcroForm << /Fields [3 0 R] /XFA (test) >>', ['pdf-form-fields']],
+      ['/AcroForm << /Fields [] /SigFlags 3 >> /JS (test)', ['pdf-action']],
+      ['/Other << /AcroForm << /Fields [] >> >>', ['pdf-form']],
+    ]) {
+      const r = await make({ pdf: syntheticPdf('Order', extra) })(attachmentTool.name, request);
+      assert.deepEqual(r, { withheld: true, needsReview: true, reason: 'pdf-policy', details });
+    }
+    assert.deepEqual(readdirSync(directory), []);
+  }
+);

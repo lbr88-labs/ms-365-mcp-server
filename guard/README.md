@@ -61,6 +61,16 @@ Empty forms may use a bounded CMYK fill color or fractional color components wit
 
 Use the offline PDF probe in Releases and confirm .20 on a fresh connection using empty identifiers. For initial diagnosis, try one unsaved pair per distinct message on up to three prior pdf-link-authentication holds and one prior pdf-form hold of unknown shape. Exclude known risk, active or protected content. Use the same get-attachment operation once per pair. Stop on drift or integrity failure. Compare byte count and SHA-256, deduplicate and verify the private destination. Review aggregate outcomes before expanding. Do not retry unchanged holds. On failure restore the previous verified release and restart only the connection.
 
+### Fixed hold details from .21
+
+The same `get-attachment` decisions and detail prefixes apply. Aggregate only the fixed diagnostic codes from ordinary authorized processing. No category authorizes a retry or a release. Never collect header text, destinations, filenames, message identifiers or file data for diagnosis.
+
+After `pdf-link-authentication` and `auth-result-untrusted`, `position-adjacent` means the result immediately followed the first matching ingress header. `position-same-hop` means other headers intervened without a Received header. `position-prior-hop` means a Received header intervened. `position-multiple-ingress` takes precedence when multiple Received headers match the ingress pattern. These describe order only. Compare the first two with documented receiver layouts and the others with relay layouts. Never infer provenance from proximity or choose another hop to clear a hold.
+
+After `pdf-form`, `form-dynamic` indicates XFA, submission or import keys. `form-structure` covers an unsupported dictionary or field shape. `form-settings` covers calculation order, appearance generation or signature settings. `form-appearance` and `form-resources` identify unsupported default appearance syntax and resource dictionaries, respectively. Reproduce relevant defaults in isolated synthetic tests before considering any correction. The generic `pdf-form` remains when no ordinary catalog exception applies. Populated catalog fields retain `pdf-form-fields`. Other policy decisions keep their precedence.
+
+Follow Releases using `guard/probe-pdfs.sh` offline. Verify the fresh stdio version, unchanged operations, fixed details and retained holds in the registered synthetic fixtures. On failure restore the previous verified release and restart only the connection. No historical replay is needed.
+
 ### Transfer integrity and recovery
 
 [Outlook attachment storage size](https://learn.microsoft.com/en-us/office/client-developer/outlook/mapi/pidtagattachsize-canonical-property) can include properties. [Graph attachment metadata](https://learn.microsoft.com/en-us/graph/api/resources/fileattachment?view=graph-rest-1.0) does not promise equality with the [raw file response](https://learn.microsoft.com/en-us/graph/api/attachment-get?view=graph-rest-1.0). Both the positive listing size and the actual response must stay within the 5 MiB limit. Never use a fixed overhead allowance or modify file bytes to match a listing.
