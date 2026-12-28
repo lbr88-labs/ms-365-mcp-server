@@ -28,6 +28,35 @@ for codec in ('charmap', 'utf-16-be', 'utf-16-le', 'cp1252', 'latin1', 'mac_roma
               'utf-8', 'ascii', 'gbk', 'gb2312', 'gb18030', 'cp950', 'cp932'):
     codecs.lookup(codec)
 
+review = len(sys.argv) > 2 and sys.argv[2] == 'review'
+suffixes = None
+if review:
+    # Preload the optional system library before isolation. Use only its
+    # built-in list. Missing library or data retains conservative rules.
+    try:
+        psl = c.CDLL('libpsl.so.5')
+        psl.psl_builtin.restype = c.c_void_p
+        psl.psl_is_public_suffix2.argtypes = [c.c_void_p, c.c_char_p, c.c_int]
+        suffixes = psl.psl_builtin()
+    except (OSError, AttributeError):
+        suffixes = None
+
+def prose_boundaries(value):
+    # Removing all whitespace can manufacture a domain across sentences.
+    # Only exempt a full stop before ordinary title-case prose when the next
+    # word is not a known suffix. Preserve direct and disguised domain vetoes.
+    if not suffixes or len(value) > 48000 or not value.isascii():
+        return False
+    def separate(match):
+        word = match.group(1).lower().encode('ascii')
+        # PSL_TYPE_ANY | PSL_TYPE_NO_STAR_RULE (libpsl.h).
+        if psl.psl_is_public_suffix2(suffixes, word, 7) != 0:
+            return match.group(0)
+        return '!' + match.group(1)
+    scoped = re.sub(r'(?<=[A-Za-z0-9])\. ([A-Z][a-z]{3,30})(?= [a-z]{2,}\b)', separate, value)
+    compact = re.sub(r'\s+', '', scoped.lower())
+    return not re.search(r'[a-z0-9-]\.[a-z]{2,}\b', compact, flags=re.ASCII)
+
 def isolate():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_CPU, (4, 4))
@@ -131,7 +160,6 @@ def inspect(data):
     page_refs = {(page.indirect_reference.idnum, page.indirect_reference.generation)
                  for page in pdf.pages if page.indirect_reference is not None}
     forbidden = set('/OpenAction /AA /JS /JavaScript /Launch /EmbeddedFile /EmbeddedFiles /EF /Filespec /RichMedia /XFA /AcroForm /SubmitForm /ImportData /GoToR /GoToE /Sound /Movie /3D /URI /Rendition /FileAttachment /Collection /Encrypt /Action /OCProperties /F /FFilter /FDecodeParms'.split())
-    review = len(sys.argv) > 2 and sys.argv[2] == 'review'
     if review:
         forbidden.update('/Annots /XObject /Image /Pattern /Shading /Type3 /ActualText /Alt /OPI /Thumb /Metadata'.split())
     stack = [pdf.trailer]
@@ -206,7 +234,10 @@ def inspect(data):
     extra = '\n'.join(strings)
     if len(text) + len(extra) > 160000:
         os._exit(32)
-    return json.dumps([text, extra], ensure_ascii=False).encode()
+    output = [text, extra]
+    if review:
+        output.extend((prose_boundaries(text), prose_boundaries(extra)))
+    return json.dumps(output, ensure_ascii=False).encode()
 
 isolate()
 # Report the failing stage only. No exception text crosses isolation.

@@ -139,6 +139,37 @@ test('Pi ChatGPT login with mocked exchange, refresh and Responses transport', a
     await assert.rejects(screen('Faktura', 'screen', env), (error) => exitCode(error) === code);
   }
   assert.equal(requests.length, 10);
+  const pair = JSON.stringify({
+    email: { subject: 'Faktura' },
+    document: { text: 'Total 123', metadata: '' },
+  });
+  for (const [raw, expected] of [
+    ['{"assessment":"clear","risk":"none"}', verdict],
+    ['{"assessment":"hold","risk":"phishing"}', { decision: 'block', reason: 'phishing' }],
+    ['{"assessment":"hold","risk":"unclear"}', { decision: 'block', reason: 'unclear' }],
+    ['{"assessment":"hold","risk":"injection"}', { decision: 'block', reason: 'injection' }],
+  ]) {
+    output = raw;
+    assert.deepEqual(await screen(pair, 'attachment-risk', env), expected);
+  }
+  for (const [raw, code] of [
+    ['{"decision":"allow","reason":"none"}', 25],
+    ['{"assessment":"clear","risk":"none","notes":"REDACTION_SENTINEL"}', 25],
+    ['{"assessment":"clear","risk":"phishing"}', 27],
+    ['{"assessment":"hold","risk":"none"}', 27],
+    ['{"assessment":"hold","risk":"unclear","risk":"none"}', 28],
+    ['{"assessment":"approve","risk":"none"}', 26],
+    ['{"assessment":"clear","risk":"unknown"}', 26],
+    ['invalid', 24],
+  ]) {
+    output = raw;
+    await assert.rejects(screen(pair, 'attachment-risk', env), (error) => exitCode(error) === code);
+  }
+  assert.equal(requests.length, 22);
+  await assert.rejects(
+    screen(pair, 'attachment-risk', { ...env, GUARD_AI_AUTH: 'api_key', GUARD_AI_KEY: 'fake' })
+  );
+  assert.equal(requests.length, 22);
 });
 
 test('only four exact verdicts cross the provider boundary and failures carry no text', async () => {

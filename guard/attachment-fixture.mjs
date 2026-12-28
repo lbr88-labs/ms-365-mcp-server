@@ -50,3 +50,27 @@ export function syntheticPdf(
     'latin1'
   );
 }
+
+export function inbound() {
+  const author = { emailAddress: { address: 'author@example.org' } };
+  const internetMessageHeaders = [
+    {
+      name: 'Received',
+      value:
+        'from edge.mail.protection.outlook.com by host.outlook.office365.com with Microsoft SMTP Server',
+    },
+    {
+      name: 'Authentication-Results',
+      value:
+        'spf=pass smtp.mailfrom=example.org; dkim=pass (signature was verified) header.d=example.org; dmarc=pass action=none header.from=example.org; compauth=pass reason=100',
+    },
+    {
+      name: 'Received',
+      value: 'from mx.example.org by edge.mail.protection.outlook.com with Microsoft SMTP Server',
+    },
+    { name: 'From', value: 'Example <author@example.org>' },
+    { name: 'X-MS-Exchange-Organization-SCL', value: '1' },
+    { name: 'X-Forefront-Antispam-Report', value: 'SFV:NSPM;CAT:NONE;DIR:INB;' },
+  ];
+  return { sender: author, from: author, internetMessageHeaders };
+}

@@ -8,7 +8,12 @@ try {
     if (input.length > 300000) throw Error();
   }
   const { text, task } = JSON.parse(input);
-  if (typeof text !== 'string' || !text.trim() || text.length > 48000 || task !== 'screen')
+  if (
+    typeof text !== 'string' ||
+    !text.trim() ||
+    text.length > 48000 ||
+    !['screen', 'attachment-risk'].includes(task)
+  )
     throw Error();
   process.stdout.write(JSON.stringify(await screen(text, task)));
 } catch (error) {
