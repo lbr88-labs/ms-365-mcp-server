@@ -130,6 +130,25 @@ const normalize = (s) =>
     .normalize('NFKC')
     .replace(/[\p{Cf}]/gu, '')
     .toLowerCase();
+// The media type may carry MIME parameters. Consume the entire value so a second
+// type, control characters or a malformed parameter cannot masquerade as a PDF.
+function pdfMetadata(value) {
+  if (typeof value !== 'string' || value.length > 4096 || /[\r\n]/u.test(value)) return false;
+  const type = /^[ \t]*application\/pdf[ \t]*/i.exec(value);
+  if (!type) return false;
+  const parameter =
+    /;[ \t]*([!#$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*=[ \t]*(?:[!#$%&'*+.^_`|~0-9A-Za-z-]+|"(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\[\x20-\x7e])*")[ \t]*/y;
+  const names = new Set();
+  parameter.lastIndex = type[0].length;
+  while (parameter.lastIndex < value.length) {
+    const match = parameter.exec(value);
+    if (!match) return false;
+    const name = match[1].toLowerCase();
+    if (names.has(name)) return false;
+    names.add(name);
+  }
+  return true;
+}
 export async function transferPdf({ message, attachmentId, call, revalidate, policy, injection }) {
   const messageId = message.id;
   const terms = (process.env.GUARD_EXCLUDE_TERMS || '')
@@ -165,10 +184,11 @@ export async function transferPdf({ message, attachmentId, call, revalidate, pol
     a.size < 1 ||
     typeof a.name !== 'string' ||
     !/^[^/\\\p{C}]{1,250}\.pdf$/iu.test(a.name) ||
-    a.contentType?.toLowerCase() !== 'application/pdf'
+    !pdfMetadata(a.contentType)
   )
     throw failure('unsupported-file');
   inspect(a.name);
+  if (a.contentType.includes(';')) inspect(a.contentType);
   const blob = await call('get-mail-attachment-content', { messageId, attachmentId });
   if (
     !['application/pdf', 'application/octet-stream'].includes(blob.mimeType?.toLowerCase()) ||
