@@ -25,6 +25,17 @@ Only use the returned file for the authorized task. Verify size and SHA-256 befo
 
 The guard requires the same sender, author, message ID, folder and revision at screening and final validation. It does not override warnings. It binds the requested attachment to the message, requires a file attachment with PDF name and MIME type, and applies local structure, exclusion and instruction screening. Files over 5 MiB or 24 pages, encrypted, active, linked, image-only, unsupported or inconclusive PDFs may be withheld. The metadata lookup covers the first 100 items. There is no OCR or malware certification. PDF contents stay local. The existing message classification provider and consent remain unchanged.
 
+### Interpreting withheld attachments
+
+A completed guarded read that withholds an attachment returns `withheld: true`, `needsReview: true` and an allowlisted `reason`. Count these labels without recording names, IDs, exception strings or file data. Earlier responses without a reason cannot be classified retrospectively. A tool-level error before screening is a separate failure.
+
+- `message-withheld` and `file-screening` require review. Keep the content withheld. Do not retry with a different endpoint or use a warning override.
+- `message-binding` means the current sender, author, revision or folder could not be verified. Re-establish the correct source before a new authorized request.
+- `unsupported-file` covers type, name or metadata mismatches. `size-limit` covers file, page or extraction bounds. `pdf-policy` includes protected, linked, incrementally updated or active documents. `no-readable-text` means at least one page lacked extractable text. `pdf-parse-failed` means strict inspection did not complete. Review the original in the trusted source or request an eligible copy.
+- `screening-unavailable`, `attachment-unavailable`, `parser-unavailable` and `delivery-unavailable` indicate failure to complete a required step. Investigate service health, source availability or local configuration before retrying through the same guard.
+
+The isolated worker preloads the inline-image helper and character codecs before enabling the unchanged system call filter. No PDF bytes are read before isolation. Run the offline PDF probe during deployment to exercise one-byte Unicode mapping, inline images, unchanged original bytes and denial cases. The release and rollback procedures below apply without configuration changes.
+
 ## Screening diagnostics
 
 Each read that returns `screening-unavailable` emits one JSON line on the firewall's standard error stream. Capture stderr separately from MCP stdout. No configuration change is needed. The guard does not store a diagnostic history. Successful screens, normal risk blocks, warnings and disabled-reader responses do not emit these events.

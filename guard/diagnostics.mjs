@@ -38,7 +38,26 @@ const defaults = new Map([
   ['revalidate', 'upstream'],
   ['attachment', 'withheld'],
 ]);
+const fileCategories = new Set([
+  'unsupported-file',
+  'size-limit',
+  'pdf-policy',
+  'no-readable-text',
+  'pdf-parse-failed',
+  'parser-unavailable',
+  'file-screening',
+  'delivery-unavailable',
+  'attachment-unavailable',
+]);
+export function attachmentReason(error, stage) {
+  const category = categories.get(error);
+  if (fileCategories.has(category)) return category;
+  if (category === 'revision') return 'message-binding';
+  if (category === 'excluded') return 'message-withheld';
+  return stage === 'attachment' ? 'attachment-unavailable' : 'screening-unavailable';
+}
 const allowed = new Set([
+  ...fileCategories,
   ...readerFailures.values(),
   'worker',
   'revision',

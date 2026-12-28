@@ -1,5 +1,5 @@
 import { transferPdf, attachmentTool } from './attachment.mjs';
-import { failure, reportFailure } from './diagnostics.mjs';
+import { failure, reportFailure, attachmentReason } from './diagnostics.mjs';
 import { randomUUID } from 'node:crypto';
 import { classify, verdictCache } from './verdict.mjs';
 import { parseFragment } from 'parse5';
@@ -266,6 +266,7 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
       );
     } catch (error) {
       reportFailure(stage, error, start, outcome);
+      if (opts.attachmentId) return { ...no, fileReason: attachmentReason(error, stage) };
       return { ...no, reason: 'screening-unavailable' };
     }
   }
@@ -339,7 +340,9 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
     const junk = junkPage.value.length ? id(junkPage.value[0].parentFolderId) : null;
     if (name === attachmentTool.name) {
       const result = await read(args.messageId, junk, { attachmentId: args.attachmentId });
-      return typeof result.filePath === 'string' ? result : { withheld: true, needsReview: true };
+      return typeof result.filePath === 'string'
+        ? result
+        : { withheld: true, needsReview: true, reason: result.fileReason ?? 'message-withheld' };
     }
     if (name === 'get-mail-message') return read(args.messageId, junk, { keys, warningToken });
     const bulk = name === 'read-mail-text';
