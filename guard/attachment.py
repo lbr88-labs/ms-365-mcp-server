@@ -59,6 +59,10 @@ def inspect(data):
         os._exit(35)
     if not data.rstrip().endswith(b'%%EOF'):
         os._exit(36)
+    # A strict reader can still accept two concatenated PDFs or a second
+    # startxref pointing back to an earlier document. Reject extra end markers.
+    if data.count(b'%%EOF') != 1:
+        os._exit(31)
     phase = 37
     pdf = pypdf.PdfReader(io.BytesIO(data), strict=True)
     if pdf.is_encrypted or '/Prev' in pdf.trailer:

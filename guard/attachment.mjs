@@ -144,12 +144,13 @@ const normalize = (s) =>
     .toLowerCase();
 // The media type may carry MIME parameters. Consume the entire value so a second
 // type, control characters or a malformed parameter cannot masquerade as a PDF.
-function pdfMetadata(value) {
+function candidateType(value, filename) {
   if (typeof value !== 'string' || value.length > 4096 || /[\r\n]/u.test(value)) return false;
-  const type = /^[ \t]*application\/pdf[ \t]*/i.exec(value);
+  const type = /^[ \t]*application\/(pdf|octet-stream)[ \t]*/i.exec(value);
   if (!type) return false;
+  const generic = type[1].toLowerCase() === 'octet-stream';
   const parameter =
-    /;[ \t]*([!#$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*=[ \t]*(?:[!#$%&'*+.^_`|~0-9A-Za-z-]+|"(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\[\x20-\x7e])*")[ \t]*/y;
+    /;[ \t]*([!#$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*=[ \t]*([!#$%&'*+.^_`|~0-9A-Za-z-]+|"(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\[\x20-\x7e])*")[ \t]*/y;
   const names = new Set();
   parameter.lastIndex = type[0].length;
   while (parameter.lastIndex < value.length) {
@@ -157,12 +158,21 @@ function pdfMetadata(value) {
     if (!match) return false;
     const name = match[1].toLowerCase();
     if (names.has(name)) return false;
+    if (generic) {
+      // Do not infer a filename from encoded continuations or ambiguous hints.
+      if (/^(?:name|filename)\*/.test(name)) return false;
+      if (name === 'name' || name === 'filename') {
+        const raw = match[2];
+        const hint = raw.startsWith('"') ? raw.slice(1, -1).replace(/\\(.)/g, '$1') : raw;
+        if (hint !== filename) return false;
+      }
+    }
     names.add(name);
   }
-  return true;
+  return generic ? 'generic' : 'pdf';
 }
 // Collect independent metadata failures. Only fixed labels leave this module.
-function metadataIssues(a) {
+function metadataIssues(a, candidate) {
   const issues = [];
   const kind = a['@odata.type'];
   if (kind === '#microsoft.graph.itemAttachment') issues.push('kind-item');
@@ -180,7 +190,7 @@ function metadataIssues(a) {
     else issues.push('name-length');
   }
   const mime = a.contentType;
-  if (!pdfMetadata(mime)) {
+  if (!candidate) {
     if (mime == null || mime === '') issues.push('mime-missing');
     else if (typeof mime !== 'string' || mime.length > 4096 || /[\r\n]/u.test(mime))
       issues.push('mime-malformed');
@@ -189,8 +199,8 @@ function metadataIssues(a) {
         .split(';', 1)[0]
         .replace(/^[ \t]+|[ \t]+$/g, '')
         .toLowerCase();
-      if (base === 'application/pdf') issues.push('mime-parameters');
-      else if (base === 'application/octet-stream') issues.push('mime-generic');
+      if (base === 'application/pdf' || base === 'application/octet-stream')
+        issues.push('mime-parameters');
       else if (/^[!#$%&'*+.^_`|~0-9a-z-]+\/[!#$%&'*+.^_`|~0-9a-z-]+$/.test(base))
         issues.push('mime-other');
       else issues.push('mime-malformed');
@@ -235,7 +245,8 @@ export async function transferPdf({
   if (found.length !== 1)
     throw failure('attachment-unavailable', [found.length ? 'lookup-duplicate' : 'lookup-missing']);
   if (a.size > max) throw failure('size-limit', ['metadata-limit']);
-  const issues = metadataIssues(a);
+  const candidate = candidateType(a.contentType, a.name);
+  const issues = metadataIssues(a, candidate);
   if (issues.length) throw failure('unsupported-file', issues);
   inspect(a.name);
   if (a.contentType.includes(';')) inspect(a.contentType);
@@ -248,6 +259,9 @@ export async function transferPdf({
     throw failure('attachment-unavailable');
   const pdf = Buffer.from(blob.blob, 'base64');
   if (!pdf.length || pdf.length > max || pdf.toString('base64') !== blob.blob) throw Error();
+  if (candidate === 'generic' && pdf.length !== a.size)
+    throw failure('attachment-unavailable', ['size-mismatch']);
+  // A generic label grants only an inspection. Never publish pre-parser bytes.
   const [text, extra] = await extract(pdf, policy, independent);
   if (typeof text !== 'string' || typeof extra !== 'string') throw Error();
   inspect(text + '\n' + extra);
