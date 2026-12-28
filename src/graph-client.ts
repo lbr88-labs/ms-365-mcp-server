@@ -234,7 +234,7 @@ function isStrippedODataKey(key: string, value: unknown): boolean {
   if (
     key === '@odata.type' &&
     value === '#microsoft.graph.fileAttachment' &&
-    process.env.MS365_MCP_RECEIPT_FILE_TYPE === '1'
+    process.env.MS365_MCP_ATTACHMENT_FILE_TYPE === '1'
   )
     return false;
   const at = key.lastIndexOf('@odata.');

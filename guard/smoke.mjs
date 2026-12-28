@@ -17,7 +17,17 @@ try {
   assert.equal(client.getServerVersion()?.version, version);
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name);
-  if (process.argv.includes('--receipts')) assert.ok(names.includes('stage-purchase-receipt'));
+  assert.ok(!names.includes('stage-purchase-receipt'));
+  if (process.argv.includes('--pdfs')) {
+    const pdf = tools.find((t) => t.name === 'get-attachment');
+    assert.ok(pdf?.annotations?.readOnlyHint);
+    assert.deepEqual(pdf.inputSchema.required, ['messageId', 'attachmentId']);
+    const bad = await client.callTool({
+      name: pdf.name,
+      arguments: { messageId: '', attachmentId: '' },
+    });
+    assert.ok(bad.isError);
+  }
   for (const name of [
     'list-mail-folders',
     'list-mail-child-folders',
@@ -35,9 +45,10 @@ try {
   assert.match(attachments.description, /metadata only/);
   assert.doesNotMatch(attachments.description, /download|converter/i);
   assert.match(attachments.inputSchema.properties.select.description, /Ignored/);
-  assert.ok(tools.every((t) => t.annotations?.readOnlyHint || t.name === 'stage-purchase-receipt'));
+  assert.ok(tools.every((t) => t.annotations?.readOnlyHint));
   for (const name of [
     'send-mail',
+    'stage-purchase-receipt',
     'get-mail-message-mime',
     'get-mail-attachment-content',
     'download-bytes',

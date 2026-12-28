@@ -13,9 +13,9 @@ it('keeps only the positive file discriminator under the opt-in guard', () => {
       }).content[0].text
     );
   try {
-    vi.stubEnv('MS365_MCP_RECEIPT_FILE_TYPE', '0');
+    vi.stubEnv('MS365_MCP_ATTACHMENT_FILE_TYPE', '0');
     expect(read()).toEqual({ value: [{}, {}] });
-    vi.stubEnv('MS365_MCP_RECEIPT_FILE_TYPE', '1');
+    vi.stubEnv('MS365_MCP_ATTACHMENT_FILE_TYPE', '1');
     expect(read()).toEqual({ value: [file, {}] });
   } finally {
     vi.unstubAllEnvs();

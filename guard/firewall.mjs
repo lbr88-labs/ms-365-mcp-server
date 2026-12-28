@@ -1,4 +1,4 @@
-import { stage as stageReceipt, tool } from './receipt.mjs';
+import { transferPdf, attachmentTool } from './attachment.mjs';
 import { failure, reportFailure } from './diagnostics.mjs';
 import { randomUUID } from 'node:crypto';
 import { classify, verdictCache } from './verdict.mjs';
@@ -123,7 +123,7 @@ export const isMail = (n) =>
   listing.has(n) ||
   folders.has(n) ||
   ['get-mail-message', 'read-mail-text', 'list-mail-attachments'].includes(n);
-export function createFirewall(call, reader, cache = verdictCache(), policy = null) {
+export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy = null) {
   // Bound to this client and to the exact version which produced the warning.
   const warned = new Map();
   async function read(messageId, junk, opts, expected) {
@@ -134,7 +134,18 @@ export function createFirewall(call, reader, cache = verdictCache(), policy = nu
     try {
       const get = (select) =>
         call('get-mail-message', { messageId, ...(select ? { select } : {}) });
-      const before = await get(preflight);
+      const fieldsForRead = opts.attachmentId ? preflight + ',from,sender' : preflight;
+      const before = await get(fieldsForRead);
+      const sameSender = (row) =>
+        !opts.attachmentId ||
+        ['from', 'sender'].every((k) => {
+          const address = before[k]?.emailAddress?.address;
+          return (
+            typeof address === 'string' &&
+            address.length > 0 &&
+            row[k]?.emailAddress?.address === address
+          );
+        });
       if (
         before.id !== messageId ||
         (!opts.search &&
@@ -169,6 +180,7 @@ export function createFirewall(call, reader, cache = verdictCache(), policy = nu
       stage = 'fetch';
       const original = await get();
       if (
+        !sameSender(original) ||
         original.id !== messageId ||
         original.changeKey !== before.changeKey ||
         original.parentFolderId !== before.parentFolderId
@@ -204,18 +216,19 @@ export function createFirewall(call, reader, cache = verdictCache(), policy = nu
         }
       );
       if (verdict.decision !== 'allow') return { ...no, reason: verdict.reason };
-      if (opts.receipt) {
-        if (spam || !policy) throw Error();
-        stage = 'receipt';
-        const result = await stageReceipt({
+      if (opts.attachmentId) {
+        if (spam || !pdfPolicy) throw Error();
+        stage = 'attachment';
+        const result = await transferPdf({
           message,
-          attachmentId: opts.receipt,
+          attachmentId: opts.attachmentId,
           call,
-          policy,
+          policy: pdfPolicy,
           injection,
           revalidate: async () => {
-            const after = await get(preflight);
+            const after = await get(fieldsForRead);
             if (
+              !sameSender(after) ||
               after.id !== messageId ||
               after.changeKey !== before.changeKey ||
               after.parentFolderId !== before.parentFolderId ||
@@ -312,8 +325,8 @@ export function createFirewall(call, reader, cache = verdictCache(), policy = nu
         r.value.map((a) => ({ id: id(a.id), size: integer(a.size), isInline: a.isInline === true }))
       );
     }
-    if (name === tool.name) {
-      if (!policy || !reader || Object.keys(args).length !== 2) throw Error();
+    if (name === attachmentTool.name) {
+      if (!pdfPolicy || !reader || Object.keys(args).length !== 2) throw Error();
       id(args.messageId);
       id(args.attachmentId);
     } else if (!isMail(name)) throw Error();
@@ -324,9 +337,9 @@ export function createFirewall(call, reader, cache = verdictCache(), policy = nu
     });
     if (!Array.isArray(junkPage.value)) throw Error();
     const junk = junkPage.value.length ? id(junkPage.value[0].parentFolderId) : null;
-    if (name === tool.name) {
-      const result = await read(args.messageId, junk, { receipt: args.attachmentId });
-      return result.staged === true ? result : { withheld: true, needsReview: true };
+    if (name === attachmentTool.name) {
+      const result = await read(args.messageId, junk, { attachmentId: args.attachmentId });
+      return typeof result.filePath === 'string' ? result : { withheld: true, needsReview: true };
     }
     if (name === 'get-mail-message') return read(args.messageId, junk, { keys, warningToken });
     const bulk = name === 'read-mail-text';
