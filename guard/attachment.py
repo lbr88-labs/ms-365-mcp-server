@@ -54,14 +54,23 @@ def isolate():
         raise RuntimeError()
 
 def inspect(data):
-    if not re.match(rb'%PDF-(?:1\.[0-7]|2\.0)[\r\n]', data) or not data.rstrip().endswith(b'%%EOF'):
-        raise ValueError()
+    global phase
+    if not re.match(rb'%PDF-(?:1\.[0-7]|2\.0)[\r\n]', data):
+        os._exit(35)
+    if not data.rstrip().endswith(b'%%EOF'):
+        os._exit(36)
+    phase = 37
     pdf = pypdf.PdfReader(io.BytesIO(data), strict=True)
     if pdf.is_encrypted or '/Prev' in pdf.trailer:
         os._exit(31)
+    phase = 38
     if not 1 <= len(pdf.pages) <= 24:
         os._exit(32)
+    phase = 39
     forbidden = set('/OpenAction /AA /JS /JavaScript /Launch /EmbeddedFile /EmbeddedFiles /EF /Filespec /RichMedia /XFA /AcroForm /SubmitForm /ImportData /GoToR /GoToE /Sound /Movie /3D /URI /Rendition /FileAttachment /Collection /Encrypt /Action /OCProperties /F /FFilter /FDecodeParms'.split())
+    review = len(sys.argv) > 2 and sys.argv[2] == 'review'
+    if review:
+        forbidden.update('/Annots /XObject /Image /Pattern /Shading /Type3 /ActualText /Alt /OPI /Thumb /Metadata'.split())
     stack = [pdf.trailer]
     seen = set()
     strings = []
@@ -87,9 +96,18 @@ def inspect(data):
                 strings.append(item)
     else:
         raise ValueError()
+    phase = 40
+    if review:
+        # Restrict independent review to text documents. No inline images,
+        # rendered external objects or invisible text rendering modes.
+        for page in pdf.pages:
+            for operands, op in page.get_contents().operations:
+                if op in (b'INLINE IMAGE', b'Do', b'sh') or (op == b'Tr' and operands != [0]):
+                    os._exit(31)
     pages = [page.extract_text() for page in pdf.pages]
     if any(not page.strip() for page in pages):
         os._exit(33)
+    phase = 41
     text = '\n'.join(pages)
     extra = '\n'.join(strings)
     if len(text) + len(extra) > 160000:
@@ -97,6 +115,8 @@ def inspect(data):
     return json.dumps([text, extra], ensure_ascii=False).encode()
 
 isolate()
+# Report the failing stage only. No exception text crosses isolation.
+phase = 34
 try:
     raw = sys.stdin.buffer.read(5242881)
     if not 0 < len(raw) <= 5242880:
@@ -104,4 +124,4 @@ try:
     out = inspect(raw)
     os._exit(0 if os.write(1, out) == len(out) else 1)
 except BaseException:
-    os._exit(34)
+    os._exit(phase)

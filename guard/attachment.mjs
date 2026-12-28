@@ -1,3 +1,4 @@
+import { reviewText } from './attachment-review.mjs';
 import { failure } from './diagnostics.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -63,13 +64,24 @@ const parserReasons = new Map([
   [33, 'no-readable-text'],
   [34, 'pdf-parse-failed'],
 ]);
-function extract(pdf, policy) {
+const parseStages = new Map([
+  [35, 'pdf-header'],
+  [36, 'pdf-eof'],
+  [37, 'pdf-reader'],
+  [38, 'pdf-pages'],
+  [39, 'pdf-objects'],
+  [40, 'pdf-text'],
+  [41, 'pdf-output'],
+]);
+function extract(pdf, policy, independent) {
   return new Promise((resolve, reject) => {
     const child = execFile(
       policy.python,
-      ['-ISB', worker, policy.parser],
+      ['-ISB', worker, policy.parser, ...(independent ? ['review'] : [])],
       { cwd: '/', env: {}, timeout: 6500, killSignal: 'SIGKILL', maxBuffer: 800000 },
       (err, out, stderr) => {
+        if (parseStages.has(err?.code))
+          return reject(failure('pdf-parse-failed', [parseStages.get(err.code)]));
         if (err || stderr)
           return reject(failure(parserReasons.get(err?.code) ?? 'parser-unavailable'));
         try {
@@ -149,7 +161,52 @@ function pdfMetadata(value) {
   }
   return true;
 }
-export async function transferPdf({ message, attachmentId, call, revalidate, policy, injection }) {
+// Collect independent metadata failures. Only fixed labels leave this module.
+function metadataIssues(a) {
+  const issues = [];
+  const kind = a['@odata.type'];
+  if (kind === '#microsoft.graph.itemAttachment') issues.push('kind-item');
+  else if (kind === '#microsoft.graph.referenceAttachment') issues.push('kind-reference');
+  else if (kind !== '#microsoft.graph.fileAttachment') issues.push('kind-unavailable');
+  if (typeof a.isInline !== 'boolean')
+    issues.push(a.isInline == null ? 'inline-missing' : 'inline-invalid');
+  if (!Number.isSafeInteger(a.size)) issues.push(a.size == null ? 'size-missing' : 'size-invalid');
+  else if (a.size < 1) issues.push('size-nonpositive');
+  if (a.name == null || a.name === '') issues.push('name-missing');
+  else if (typeof a.name !== 'string') issues.push('name-invalid');
+  else if (!/^[^/\\\p{C}]{1,250}\.pdf$/iu.test(a.name)) {
+    if (/[/\\\p{C}]/u.test(a.name)) issues.push('name-unsafe');
+    else if (!/\.pdf$/iu.test(a.name)) issues.push('name-extension');
+    else issues.push('name-length');
+  }
+  const mime = a.contentType;
+  if (!pdfMetadata(mime)) {
+    if (mime == null || mime === '') issues.push('mime-missing');
+    else if (typeof mime !== 'string' || mime.length > 4096 || /[\r\n]/u.test(mime))
+      issues.push('mime-malformed');
+    else {
+      const base = mime
+        .split(';', 1)[0]
+        .replace(/^[ \t]+|[ \t]+$/g, '')
+        .toLowerCase();
+      if (base === 'application/pdf') issues.push('mime-parameters');
+      else if (base === 'application/octet-stream') issues.push('mime-generic');
+      else if (/^[!#$%&'*+.^_`|~0-9a-z-]+\/[!#$%&'*+.^_`|~0-9a-z-]+$/.test(base))
+        issues.push('mime-other');
+      else issues.push('mime-malformed');
+    }
+  }
+  return issues;
+}
+export async function transferPdf({
+  message,
+  attachmentId,
+  call,
+  revalidate,
+  policy,
+  injection,
+  independent = false,
+}) {
   const messageId = message.id;
   const terms = (process.env.GUARD_EXCLUDE_TERMS || '')
     .split(',')
@@ -175,18 +232,11 @@ export async function transferPdf({ message, attachmentId, call, revalidate, pol
   });
   const found = page.value.filter((a) => a.id === attachmentId);
   const [a] = found;
-  if (found.length !== 1) throw failure('attachment-unavailable');
-  if (a.size > max) throw failure('size-limit');
-  if (
-    a['@odata.type'] !== '#microsoft.graph.fileAttachment' ||
-    typeof a.isInline !== 'boolean' ||
-    !Number.isSafeInteger(a.size) ||
-    a.size < 1 ||
-    typeof a.name !== 'string' ||
-    !/^[^/\\\p{C}]{1,250}\.pdf$/iu.test(a.name) ||
-    !pdfMetadata(a.contentType)
-  )
-    throw failure('unsupported-file');
+  if (found.length !== 1)
+    throw failure('attachment-unavailable', [found.length ? 'lookup-duplicate' : 'lookup-missing']);
+  if (a.size > max) throw failure('size-limit', ['metadata-limit']);
+  const issues = metadataIssues(a);
+  if (issues.length) throw failure('unsupported-file', issues);
   inspect(a.name);
   if (a.contentType.includes(';')) inspect(a.contentType);
   const blob = await call('get-mail-attachment-content', { messageId, attachmentId });
@@ -198,9 +248,10 @@ export async function transferPdf({ message, attachmentId, call, revalidate, pol
     throw failure('attachment-unavailable');
   const pdf = Buffer.from(blob.blob, 'base64');
   if (!pdf.length || pdf.length > max || pdf.toString('base64') !== blob.blob) throw Error();
-  const [text, extra] = await extract(pdf, policy);
+  const [text, extra] = await extract(pdf, policy, independent);
   if (typeof text !== 'string' || typeof extra !== 'string') throw Error();
   inspect(text + '\n' + extra);
+  if (independent && (!reviewText(text) || !reviewText(extra))) throw failure('file-screening');
   await revalidate();
   try {
     return deliver(pdf, policy);

@@ -27,6 +27,11 @@ try {
       arguments: { messageId: '', attachmentId: '' },
     });
     assert.ok(bad.isError);
+    assert.deepEqual(JSON.parse(bad.content[0].text), {
+      withheld: true,
+      reason: 'unavailable-or-unsupported',
+      guardVersion: version,
+    });
   }
   for (const name of [
     'list-mail-folders',

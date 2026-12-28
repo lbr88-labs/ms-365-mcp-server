@@ -128,11 +128,20 @@ server.setRequestHandler('tools/call', async ({ params }) => {
   try {
     const { name, arguments: args = {} } = params;
     if (!names.has(name)) throw Error();
-    if (isMail(name) || name === pdfTool.name) return reply(await firewall(name, args));
+    if (name === pdfTool.name)
+      return reply({ ...(await firewall(name, args)), guardVersion: version });
+    if (isMail(name)) return reply(await firewall(name, args));
     if (args.expand !== undefined) throw Error();
     return await client.callTool({ name, arguments: args });
   } catch {
-    return reply({ withheld: true, reason: 'unavailable-or-unsupported' }, true);
+    return reply(
+      {
+        withheld: true,
+        reason: 'unavailable-or-unsupported',
+        ...(pdfPolicy && params.name === pdfTool.name ? { guardVersion: version } : {}),
+      },
+      true
+    );
   }
 });
 server.onclose = () => void client.close();
