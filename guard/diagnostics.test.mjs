@@ -26,6 +26,7 @@ const withheld = {
   untrusted: true,
   reason: 'screening-unavailable',
 };
+const denied = (...details) => ({ ...withheld, details });
 const get = (gate) => gate('get-mail-message', { messageId: secret });
 const upstream = (name) => {
   if (name === 'list-mail-folder-messages') return { value: [] };
@@ -68,7 +69,7 @@ test('allowlist rejects forged categories, cache labels and thrown data', async 
   const gate = createFirewall(upstream, () => {
     throw hostile;
   });
-  assert.deepEqual(await get(gate), withheld);
+  assert.deepEqual(await get(gate), denied('reader', 'worker'));
   expect(['reader', 'worker', 'miss']);
   assert.deepEqual(
     await get(
@@ -80,13 +81,13 @@ test('allowlist rejects forged categories, cache labels and thrown data', async 
         }
       )
     ),
-    withheld
+    denied('cache', 'cache-error')
   );
   expect(['cache', 'cache-error', 'error']);
   console.error.mock.mockImplementation(() => {
     throw hostile;
   });
-  assert.deepEqual(await get(gate), withheld);
+  assert.deepEqual(await get(gate), denied('reader', 'worker'));
 });
 
 test('preflight, input and revision failures never reach the reader', async (t) => {
@@ -109,13 +110,13 @@ test('preflight, input and revision failures never reach the reader', async (t) 
       (name, args) => (name === 'get-mail-message' ? fetch(args) : upstream(name)),
       reader
     );
-    assert.deepEqual(await get(gate), withheld);
+    assert.deepEqual(await get(gate), denied(stage, category));
     expect([stage, category, 'unused']);
   }
   const old = process.env.GUARD_EXCLUDE_TERMS;
   try {
     process.env.GUARD_EXCLUDE_TERMS = secret;
-    assert.deepEqual(await get(createFirewall(upstream, reader)), withheld);
+    assert.deepEqual(await get(createFirewall(upstream, reader)), denied('input', 'excluded'));
     expect(['input', 'excluded', 'unused']);
   } finally {
     if (old === undefined) delete process.env.GUARD_EXCLUDE_TERMS;
@@ -132,7 +133,10 @@ test('shared invalid verdict fails closed, retries only on next request, caches 
       : { decision: 'block', reason: 'phishing' }
   );
   const gate = createFirewall(upstream, reader);
-  assert.deepEqual(await Promise.all([get(gate), get(gate)]), [withheld, withheld]);
+  assert.deepEqual(await Promise.all([get(gate), get(gate)]), [
+    denied('reader', 'invalid-verdict'),
+    denied('reader', 'invalid-verdict'),
+  ]);
   expect(['reader', 'invalid-verdict', 'miss'], ['reader', 'invalid-verdict', 'shared']);
   assert.equal(reader.mock.callCount(), 1);
   for (let i = 0; i < 2; i++)
@@ -152,7 +156,9 @@ test('later text failure records memory and disk hits without disclosing keys', 
     [first, 'memory'],
     [build(), 'disk'],
   ]) {
-    assert.deepEqual((await gate('read-mail-text', { messageIds: [secret] })).value, [withheld]);
+    assert.deepEqual((await gate('read-mail-text', { messageIds: [secret] })).value, [
+      denied('text', 'upstream'),
+    ]);
     expect(['text', 'upstream', source]);
   }
   assert.equal(reader.mock.callCount(), 1);
@@ -183,8 +189,10 @@ test('held refresh lock fails search and direct read before inference, without w
   });
   const gate = createFirewall(upstream, reader);
   await planStore(dir).modify('openai', async () => {
-    assert.deepEqual((await gate('list-mail-messages', { search: secret })).value, [withheld]);
-    assert.deepEqual(await get(gate), withheld);
+    assert.deepEqual((await gate('list-mail-messages', { search: secret })).value, [
+      denied('reader', 'refresh-busy'),
+    ]);
+    assert.deepEqual(await get(gate), denied('reader', 'refresh-busy'));
     expect(['reader', 'refresh-busy', 'miss'], ['reader', 'refresh-busy', 'miss']);
     assert.equal(reader.mock.callCount(), 2);
     assert.equal(fetch.mock.callCount(), 0);
@@ -196,7 +204,10 @@ test('real worker with empty synthetic credential store returns only a fixed cat
   const old = process.env;
   process.env = { GUARD_AI_DIR: temp(t), GUARD_AI_MODEL: secret };
   try {
-    assert.deepEqual(await get(createFirewall(upstream, runReader)), withheld);
+    assert.deepEqual(
+      await get(createFirewall(upstream, runReader)),
+      denied('reader', 'credentials')
+    );
     expect(['reader', 'credentials', 'miss']);
   } finally {
     process.env = old;
@@ -214,7 +225,7 @@ test('worker deadlines and provider errors never forward details', async (t) => 
     const gate = createFirewall(upstream, () => {
       throw workerFailure({ ...error, stderr: secret });
     });
-    assert.deepEqual(await get(gate), withheld);
+    assert.deepEqual(await get(gate), denied('reader', category));
     expect(['reader', category, 'miss']);
   }
 });
@@ -233,12 +244,14 @@ test('extra fields and final text revalidation stay bound to the screened revisi
   }, reader);
   assert.deepEqual(
     await gate('get-mail-message', { messageId: secret, select: 'custom' }),
-    withheld
+    denied('fields', 'revision')
   );
   expect(['fields', 'revision', 'unused']);
   assert.equal(reader.mock.callCount(), 0);
   reads = 0;
-  assert.deepEqual((await gate('read-mail-text', { messageIds: [secret] })).value, [withheld]);
+  assert.deepEqual((await gate('read-mail-text', { messageIds: [secret] })).value, [
+    denied('revalidate', 'revision'),
+  ]);
   expect(['revalidate', 'revision', 'miss']);
   assert.equal(reader.mock.callCount(), 1);
 });
@@ -260,4 +273,33 @@ test('local blocks, warnings and allowed reads do not emit failure records', asy
   assert.deepEqual(await read(message), message);
   assert.equal(reader.mock.callCount(), 1);
   expect();
+});
+
+test('a single unavailable result in a long synthetic search stays local to the affected item', async (t) => {
+  const expect = capture(t);
+  const rows = Array.from({ length: 300 }, (_, i) => ({ ...message, id: 'fixture' + i }));
+  let calls = 0;
+  const gate = createFirewall(
+    (name, args) => {
+      if (name === 'list-mail-messages')
+        return { value: rows.slice(args.skip, args.skip + args.top) };
+      if (name === 'get-mail-message') return rows.find((row) => row.id === args.messageId);
+      return upstream(name);
+    },
+    async () => {
+      if (calls++ === 281) throw failure('timeout');
+      return safe;
+    }
+  );
+  const result = [];
+  for (let skip = 0; skip < rows.length; skip += 10) {
+    result.push(
+      ...(await gate('list-mail-messages', { skip, top: 10, search: 'fixture', select: 'subject' }))
+        .value
+    );
+  }
+  assert.equal(calls, 300);
+  assert.equal(result.filter((r) => !r.withheld).length, 299);
+  assert.deepEqual(result[281], { ...denied('reader', 'timeout'), id: rows[281].id });
+  expect(['reader', 'timeout', 'miss']);
 });

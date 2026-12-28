@@ -43,7 +43,7 @@ const firewall = createFirewall(
     const r = await client.callTool({ name, arguments: args });
     if (pdfPolicy && name === 'get-mail-attachment-content') {
       if (r.isError || r.content.length !== 2 || r.content[1].type !== 'resource') throw Error();
-      return r.content[1].resource;
+      return { ...r.content[1].resource, transfer: r._meta };
     }
     if (r.isError || r.content.length !== 1 || r.content[0].type !== 'text') throw Error();
     return JSON.parse(r.content[0].text);

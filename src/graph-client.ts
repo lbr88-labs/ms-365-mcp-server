@@ -1,4 +1,5 @@
 import logger from './logger.js';
+import { createHash } from 'node:crypto';
 import { describeError, describeShape, describeUrl } from './lib/log-safe.js';
 import AuthManager from './auth.js';
 import { encode as toonEncode } from '@toon-format/toon';
@@ -144,6 +145,7 @@ interface GraphResponseMetadata {
   result_count?: number;
   result_has_more?: boolean;
   response_bytes?: number;
+  guard_sha256?: string;
 }
 
 interface GraphRequestResult {
@@ -416,6 +418,35 @@ class GraphClient {
       const buffer = await readBody(response, options.maxBytes);
       // Bytes actually transferred, before base64 inflates them ~1.37x.
       metadata = { ...metadata, response_bytes: buffer.byteLength };
+
+      // This metadata stays on the private Graph-to-guard hop. Measure the
+      // complete decoded HTTP body before converting it to an MCP resource.
+      if (
+        process.env.MS365_MCP_ATTACHMENT_FILE_TYPE === '1' &&
+        options.blobOutput &&
+        /^\/me\/messages\/[^/?]+\/attachments\/[^/?]+\/\$value(?:\?|$)/.test(endpoint)
+      ) {
+        const length = response.headers.get('content-length');
+        const encoding = response.headers.get('content-encoding')?.toLowerCase() ?? 'identity';
+        // Fetch already decodes encoded bodies. Their Content-Length describes
+        // encoded bytes, while the stream cap and digest cover decoded bytes.
+        if (
+          !options.forceBinary ||
+          !options.maxBytes ||
+          response.status !== 200 ||
+          response.headers.has('content-range') ||
+          !buffer.length ||
+          !['identity', 'gzip', 'deflate', 'br'].includes(encoding) ||
+          (length !== null &&
+            (!/^\d+$/.test(length) ||
+              !Number.isSafeInteger(Number(length)) ||
+              Number(length) < 1 ||
+              (encoding === 'identity' && Number(length) !== buffer.length)))
+        ) {
+          throw new Error('Invalid attachment transport');
+        }
+        metadata.guard_sha256 = createHash('sha256').update(buffer).digest('hex');
+      }
 
       let text: string | undefined;
       if (!isBinaryResponse) {

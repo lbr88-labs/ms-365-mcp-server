@@ -42,6 +42,11 @@ function context(t) {
     after = {},
     reader = ok,
     mimeType = 'application/pdf',
+    transfer = {
+      http_status: 200,
+      response_bytes: pdf.length,
+      guard_sha256: createHash('sha256').update(pdf).digest('hex'),
+    },
     pdfEnabled = true,
   } = {}) {
     const row = {
@@ -84,7 +89,7 @@ function context(t) {
         }
         assert.equal(n, 'get-mail-attachment-content');
         assert.deepEqual(a, request);
-        return { mimeType, blob: pdf.toString('base64') };
+        return { mimeType, blob: pdf.toString('base64'), transfer };
       },
       reader,
       undefined,
@@ -262,6 +267,7 @@ test('upstream exception strings never cross the attachment boundary', async () 
     withheld: true,
     needsReview: true,
     reason: 'screening-unavailable',
+    details: ['preflight', 'upstream'],
   });
 });
 
@@ -602,7 +608,33 @@ test(
     for (const [opts, reason] of [
       [{ mimeType: 'image/png' }, 'attachment-unavailable'],
       [{ mimeType: 'text/html' }, 'attachment-unavailable'],
-      [{ metadata: { size: pdf.length + 1 } }, 'attachment-unavailable'],
+      [{ transfer: null }, 'attachment-unavailable'],
+      [
+        {
+          transfer: {
+            http_status: 206,
+            response_bytes: pdf.length,
+            guard_sha256: createHash('sha256').update(pdf).digest('hex'),
+          },
+        },
+        'attachment-unavailable',
+      ],
+      [
+        {
+          transfer: {
+            http_status: 200,
+            response_bytes: pdf.length - 1,
+            guard_sha256: createHash('sha256').update(pdf).digest('hex'),
+          },
+        },
+        'attachment-unavailable',
+      ],
+      [
+        {
+          transfer: { http_status: 200, response_bytes: pdf.length, guard_sha256: '0'.repeat(64) },
+        },
+        'attachment-unavailable',
+      ],
       [{ pdf: Buffer.from('MZfake.exe') }, 'pdf-parse-failed'],
       [{ pdf: Buffer.from('PK\x03\x04filename.pdf') }, 'pdf-parse-failed'],
       [{ pdf: Buffer.from('%PDF-1.7\n<html>fake</html>\n%%EOF') }, 'pdf-parse-failed'],
@@ -633,7 +665,7 @@ test(
           ['withheld', 'needsReview', 'reason', 'details'].includes(k)
         )
       );
-      if (opts.metadata?.size) assert.deepEqual(result.details, ['size-mismatch']);
+      if ('transfer' in opts) assert.deepEqual(result.details, ['transfer-integrity']);
       assert.deepEqual(readdirSync(directory), []);
     }
   }
@@ -664,5 +696,25 @@ test(
     const doc = await gate(attachmentTool.name, request);
     assert.deepEqual(readFileSync(doc.filePath), pdf);
     assert.ok((await gate('get-mail-message', { messageId: 'm' })).withheld);
+  }
+);
+
+test(
+  'file integrity uses the actual transport length and digest independently of the store size',
+  { skip: !process.env.TEST_PDF_PARSER },
+  async (t) => {
+    const { make } = context(t);
+    const pdf = syntheticPdf('Safety and maintenance guide');
+    for (const size of [pdf.length + 371, pdf.length, pdf.length - 1]) {
+      for (const contentType of [generic, 'application/pdf']) {
+        const r = await make({ metadata: { contentType, size }, pdf, mimeType: generic })(
+          attachmentTool.name,
+          request
+        );
+        assert.equal(r.size, pdf.length);
+        assert.equal(r.sha256, createHash('sha256').update(pdf).digest('hex'));
+        assert.deepEqual(readFileSync(r.filePath), pdf);
+      }
+    }
   }
 );
