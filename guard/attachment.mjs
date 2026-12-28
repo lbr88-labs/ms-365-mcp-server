@@ -1,3 +1,4 @@
+import { failure } from './diagnostics.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -56,6 +57,12 @@ export function config(home) {
   if (!isAbsolute(policy.python) || !lstatSync(realpathSync(policy.python)).isFile()) throw Error();
   return policy;
 }
+const parserReasons = new Map([
+  [31, 'pdf-policy'],
+  [32, 'size-limit'],
+  [33, 'no-readable-text'],
+  [34, 'pdf-parse-failed'],
+]);
 function extract(pdf, policy) {
   return new Promise((resolve, reject) => {
     const child = execFile(
@@ -63,11 +70,12 @@ function extract(pdf, policy) {
       ['-ISB', worker, policy.parser],
       { cwd: '/', env: {}, timeout: 6500, killSignal: 'SIGKILL', maxBuffer: 800000 },
       (err, out, stderr) => {
-        if (err || stderr) return reject(Error());
+        if (err || stderr)
+          return reject(failure(parserReasons.get(err?.code) ?? 'parser-unavailable'));
         try {
           resolve(JSON.parse(out));
         } catch {
-          reject(Error());
+          reject(failure('parser-unavailable'));
         }
       }
     );
@@ -128,7 +136,7 @@ export async function transferPdf({ message, attachmentId, call, revalidate, pol
     .split(',')
     .map((s) => normalize(s.trim()))
     .filter(Boolean);
-  if (!terms.length || message.isDraft !== false) throw Error();
+  if (!terms.length || message.isDraft !== false) throw failure('excluded');
   const inspect = (s) => {
     const scope = normalize(s);
     const compact = scope.replace(/[^\p{L}\p{N}]/gu, '');
@@ -139,7 +147,7 @@ export async function transferPdf({ message, attachmentId, call, revalidate, pol
         compact
       )
     )
-      throw Error();
+      throw failure('file-screening');
   };
   const page = await call('list-mail-attachments', {
     messageId,
@@ -148,18 +156,18 @@ export async function transferPdf({ message, attachmentId, call, revalidate, pol
   });
   const found = page.value.filter((a) => a.id === attachmentId);
   const [a] = found;
+  if (found.length !== 1) throw failure('attachment-unavailable');
+  if (a.size > max) throw failure('size-limit');
   if (
-    found.length !== 1 ||
     a['@odata.type'] !== '#microsoft.graph.fileAttachment' ||
     typeof a.isInline !== 'boolean' ||
     !Number.isSafeInteger(a.size) ||
     a.size < 1 ||
-    a.size > max ||
     typeof a.name !== 'string' ||
     !/^[^/\\\p{C}]{1,250}\.pdf$/iu.test(a.name) ||
     a.contentType?.toLowerCase() !== 'application/pdf'
   )
-    throw Error();
+    throw failure('unsupported-file');
   inspect(a.name);
   const blob = await call('get-mail-attachment-content', { messageId, attachmentId });
   if (
@@ -167,12 +175,16 @@ export async function transferPdf({ message, attachmentId, call, revalidate, pol
     typeof blob.blob !== 'string' ||
     blob.blob.length > Math.ceil(max / 3) * 4
   )
-    throw Error();
+    throw failure('attachment-unavailable');
   const pdf = Buffer.from(blob.blob, 'base64');
   if (!pdf.length || pdf.length > max || pdf.toString('base64') !== blob.blob) throw Error();
   const [text, extra] = await extract(pdf, policy);
   if (typeof text !== 'string' || typeof extra !== 'string') throw Error();
   inspect(text + '\n' + extra);
   await revalidate();
-  return deliver(pdf, policy);
+  try {
+    return deliver(pdf, policy);
+  } catch {
+    throw failure('delivery-unavailable');
+  }
 }

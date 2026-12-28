@@ -14,13 +14,17 @@ if sys.platform != 'linux' or not sys.flags.isolated or set(os.environ) - {'LC_C
 sys.path.insert(0, sys.argv[1])
 import pypdf
 import pypdf.filters
+# These helpers are otherwise loaded lazily while parsing untrusted streams.
+import pypdf.generic._image_inline
 import pypdf._codecs._codecs
 from pypdf.generic import IndirectObject
 
 if pypdf.__version__ != '7.4.2':
     raise RuntimeError()
 logging.disable(logging.CRITICAL)
-for codec in ('utf-16-be', 'utf-16-le', 'cp1252', 'latin1', 'mac_roman', 'utf-8', 'ascii'):
+# Resolve text codecs, including the predefined CMaps, before disabling file access.
+for codec in ('charmap', 'utf-16-be', 'utf-16-le', 'cp1252', 'latin1', 'mac_roman',
+              'utf-8', 'ascii', 'gbk', 'gb2312', 'gb18030', 'cp950', 'cp932'):
     codecs.lookup(codec)
 
 def isolate():
@@ -53,8 +57,10 @@ def inspect(data):
     if not re.match(rb'%PDF-(?:1\.[0-7]|2\.0)[\r\n]', data) or not data.rstrip().endswith(b'%%EOF'):
         raise ValueError()
     pdf = pypdf.PdfReader(io.BytesIO(data), strict=True)
-    if pdf.is_encrypted or not 1 <= len(pdf.pages) <= 24 or '/Prev' in pdf.trailer:
-        raise ValueError()
+    if pdf.is_encrypted or '/Prev' in pdf.trailer:
+        os._exit(31)
+    if not 1 <= len(pdf.pages) <= 24:
+        os._exit(32)
     forbidden = set('/OpenAction /AA /JS /JavaScript /Launch /EmbeddedFile /EmbeddedFiles /EF /Filespec /RichMedia /XFA /AcroForm /SubmitForm /ImportData /GoToR /GoToE /Sound /Movie /3D /URI /Rendition /FileAttachment /Collection /Encrypt /Action /OCProperties /F /FFilter /FDecodeParms'.split())
     stack = [pdf.trailer]
     seen = set()
@@ -70,24 +76,24 @@ def inspect(data):
                 stack.append(item.get_object())
         elif isinstance(item, dict):
             if forbidden.intersection(item) or ('/S' in item and '/A' in item):
-                raise ValueError()
+                os._exit(31)
             stack.extend(item.values())
         elif isinstance(item, list):
             stack.extend(item)
         elif isinstance(item, str):
             if item in forbidden:
-                raise ValueError()
+                os._exit(31)
             if not item.startswith('/'):
                 strings.append(item)
     else:
         raise ValueError()
     pages = [page.extract_text() for page in pdf.pages]
     if any(not page.strip() for page in pages):
-        raise ValueError()
+        os._exit(33)
     text = '\n'.join(pages)
     extra = '\n'.join(strings)
     if len(text) + len(extra) > 160000:
-        raise ValueError()
+        os._exit(32)
     return json.dumps([text, extra], ensure_ascii=False).encode()
 
 isolate()
@@ -98,4 +104,4 @@ try:
     out = inspect(raw)
     os._exit(0 if os.write(1, out) == len(out) else 1)
 except BaseException:
-    os._exit(1)
+    os._exit(34)
