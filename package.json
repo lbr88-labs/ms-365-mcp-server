@@ -37,7 +37,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@azure/msal-node": "^7.1.1",
+    "@azure/msal-node": "^7.1.2",
     "@modelcontextprotocol/node": "^2.1.2",
     "@modelcontextprotocol/server": "^2.4.0",
     "@toon-format/toon": "^2.3.1",
