@@ -19,6 +19,38 @@ const schema = z
   })
   .strict()
   .refine((v) => (v.decision === 'allow') === (v.reason === 'none'));
+// Validate inside the worker, before any provider output crosses into the guard.
+// The parent also validates the worker result and any cached verdict.
+export function parseVerdict(raw) {
+  let value;
+  try {
+    if (typeof raw !== 'string' || raw.length > 3000) throw Error();
+    value = JSON.parse(raw);
+  } catch {
+    throw failure('invalid-response');
+  }
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    !Object.hasOwn(value, 'decision') ||
+    !Object.hasOwn(value, 'reason') ||
+    Object.keys(value).length !== 2
+  )
+    throw failure('verdict-shape');
+  if (
+    !['allow', 'block'].includes(value.decision) ||
+    !['none', 'injection', 'phishing', 'unclear'].includes(value.reason)
+  )
+    throw failure('verdict-value');
+  // JSON.parse keeps the last value for duplicate keys, including escaped keys.
+  // At this point all permitted keys and values are fixed colon-free strings.
+  // Two members therefore require exactly two separators in the original JSON.
+  if (raw.split(':').length !== 3) throw failure('verdict-duplicate');
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw failure('verdict-conflict');
+  return parsed.data;
+}
 const ttl = 86400000;
 export function verdictCache(dir, namespace, now = Date.now) {
   const active = new Map(),

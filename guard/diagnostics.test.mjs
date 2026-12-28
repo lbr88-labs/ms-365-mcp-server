@@ -303,3 +303,49 @@ test('a single unavailable result in a long synthetic search stays local to the 
   assert.deepEqual(result[281], { ...denied('reader', 'timeout'), id: rows[281].id });
   expect(['reader', 'timeout', 'miss']);
 });
+
+test('search, message and attachment requests hold malformed verdicts without caching or downloading', async (t) => {
+  const expect = capture(t);
+  const { parseVerdict } = await import('./verdict.mjs');
+  const row = {
+    ...message,
+    from: { emailAddress: { address: 'synthetic@example.org' } },
+    sender: { emailAddress: { address: 'synthetic@example.org' } },
+    isDraft: false,
+  };
+  let files = 0;
+  let calls = 0;
+  const gate = createFirewall(
+    (op) => {
+      if (op.includes('attachment')) files++;
+      return op === 'get-mail-message' ? row : upstream(op);
+    },
+    () => {
+      calls++;
+      try {
+        return parseVerdict('{"decision":"block","decision":"allow","reason":"none"}');
+      } catch (error) {
+        throw workerFailure({ code: exitCode(error) });
+      }
+    },
+    verdictCache(),
+    {}
+  );
+  const details = ['reader', 'verdict-duplicate'];
+  assert.deepEqual((await gate('list-mail-messages', { search: secret })).value, [
+    denied(...details),
+  ]);
+  assert.deepEqual(await get(gate), denied(...details));
+  assert.deepEqual(
+    await gate('get-attachment', { messageId: secret, attachmentId: 'attachment' }),
+    {
+      withheld: true,
+      needsReview: true,
+      reason: 'screening-unavailable',
+      details,
+    }
+  );
+  assert.equal(files, 0);
+  assert.equal(calls, 3);
+  expect(...Array.from({ length: 3 }, () => [...details, 'miss']));
+});
