@@ -146,9 +146,19 @@ def empty_form(form):
         return False
     if '/SigFlags' in form and (type(form['/SigFlags']) is not NumberObject or form['/SigFlags'] != 0):
         return False
-    if '/DA' in form and (type(form['/DA']) is not TextStringObject or not re.fullmatch(
-            r' */[A-Za-z0-9_-]{1,48} +[0-9]{1,3} +Tf(?: +0 +g)? *', form['/DA'])):
-        return False
+    if '/DA' in form:
+        appearance = form['/DA']
+        # Only a font selection and optional gray or RGB color. No free-form operators.
+        if type(appearance) is not TextStringObject or len(appearance) > 160:
+            return False
+        parts = appearance.split()
+        if (len(parts) not in (3, 5, 7) or not re.fullmatch(r'/[A-Za-z0-9_-]{1,48}', parts[0])
+                or not re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{1,4})?', parts[1]) or parts[2] != 'Tf'):
+            return False
+        if len(parts) > 3 and (parts[-1] != ('g' if len(parts) == 5 else 'rg') or
+                not all(re.fullmatch(r'(?:0(?:\.[0-9]{1,4})?|1(?:\.0{1,4})?)', n)
+                        for n in parts[3:-1])):
+            return False
     if '/DR' in form:
         defaults = form['/DR']
         if type(defaults) is not DictionaryObject or set(defaults) - {'/Font'}:
@@ -163,6 +173,15 @@ def empty_form(form):
                         or font['/Type'] != '/Font'):
                     return False
     return True
+
+
+def classic_line(stream, data):
+    # Preserve absolute offsets. PDF permits CR, LF and CRLF.
+    line = re.compile(rb'([^\r\n]{1,80})(?:\r\n?|\n)').match(data, stream.tell())
+    if not line:
+        return b''
+    stream.seek(line.end())
+    return line[1]
 
 
 def classic_linearization(data, pdf):
@@ -185,12 +204,13 @@ def classic_linearization(data, pdf):
     if not (1 < split < size and ids == list(range(split, size)) + list(range(1, split)) and
             offsets[split] < first < offsets[ids[1]] and
             offsets[ids[-1]] < main and re.fullmatch(
-                rb'%PDF-[0-9]\.[0-9]\r?\n(?:%[^\r\n]*\r?\n)?', data[:offsets[split]])):
+                rb'%PDF-[0-9]\.[0-9](?:\r\n?|\n)(?:%[^\r\n]*(?:\r\n?|\n))?', data[:offsets[split]])):
         return False
     info = pdf.get_object(split)
     if (type(info) is not DictionaryObject or
             set(info) != {'/Linearized', '/L', '/H', '/O', '/E', '/N', '/T'} or
-            any(type(info.get(k)) is not NumberObject for k in info if k != '/H') or
+            any(type(info.get(k)) is not NumberObject for k in info if k not in ('/H', '/Linearized')) or
+            type(info['/Linearized']) not in (NumberObject, FloatObject) or
             info['/Linearized'] != 1 or info['/L'] != len(data) or
             info['/N'] != len(pdf.pages) or info['/O'] != pdf.pages[0].indirect_reference.idnum or
             info['/E'] != offsets[1] or not first < info['/E'] < main):
@@ -205,14 +225,14 @@ def classic_linearization(data, pdf):
     for start, end, lo, hi, pointer in ((first, offsets[ids[1]], split, size, 0),
                                          (main, len(data), 0, split, first)):
         stream.seek(start)
-        if stream.readline().strip() != b'xref' or stream.readline().split() != [
+        if classic_line(stream, data).strip() != b'xref' or classic_line(stream, data).split() != [
                 str(lo).encode(), str(hi - lo).encode()]:
             return False
         if not lo and info['/T'] != stream.tell() - 1:
             return False
         for oid in range(lo, hi):
             entry = b'0000000000 65535 f' if not oid else b'%010d 00000 n' % offsets[oid]
-            if stream.readline().rstrip() != entry:
+            if classic_line(stream, data).rstrip() != entry:
                 return False
         prefix = re.compile(rb'trailer\s+').match(data, stream.tell())
         if not prefix:
@@ -234,15 +254,114 @@ def classic_linearization(data, pdf):
     # Reject gaps containing extra objects, shadow versions or trailing data.
     for i, oid in enumerate(ids):
         end = first if not i else offsets[ids[i + 1]] if i + 1 < len(ids) else main
-        stream.seek(offsets[oid])
-        if stream.readline().split() != [str(oid).encode(), b'0', b'obj']:
+        header = re.compile(str(oid).encode() + rb'[ \t]+0[ \t]+obj(?:[ \t\r\n]+|(?=<<))').match(data, offsets[oid])
+        if not header:
             return False
+        stream.seek(header.end())
         obj = read_object(stream, pdf)
         if (not re.fullmatch(rb'\s+endobj\s+', data[stream.tell():end]) or
                 (isinstance(obj, dict) and obj.get('/Type') in ('/ObjStm', '/XRef')) or
                 (offsets[oid] == hints[0] and not isinstance(obj, StreamObject))):
             return False
     return True
+
+
+def metadata_append(data):
+    # A single fresh /Info object can be proven to leave every existing object
+    # untouched. Require a complete classic base and consume the entire suffix.
+    cut = data.index(b'%%EOF') + 5
+    if len(data) - cut > 16384 or data.count(b'%PDF-') != 1 or data.count(b'startxref') != 2:
+        return None
+    match = re.fullmatch(
+        rb'[\r\n]+(?P<obj>(?P<id>[1-9][0-9]{0,5}) 0 obj\s*<<(?P<props>[^<>]+)>>\s*endobj)\s+'
+        rb'(?P<table>xref\s+(?P=id) 1\s+(?P<off>[0-9]{10}) 00000 n\s+trailer\s*<<'
+        rb'\s*/Size\s+(?P<size>[0-9]{1,6})\s+/Root\s+(?P<root>[0-9]{1,6}) 0 R'
+        rb'\s+/Info\s+(?P=id) 0 R\s+/Prev\s+(?P<prev>[0-9]{1,8})\s*>>)'
+        rb'\s+startxref\s+(?P<xref>[0-9]{1,8})\s+%%EOF\s*', data[cut:])
+    if not match:
+        return None
+    oid = int(match['id'])
+    pos = cut + match.start('obj')
+    if (oid > 10000 or pos != int(match['off']) or cut + match.start('table') != int(match['xref'])
+            or int(match['size']) != oid + 1):
+        return None
+    props = match['props'].strip()
+    values = {}
+    while props:
+        entry = re.match(rb'/(Title|Subject|Creator|Producer|Author|Keywords|ModDate|CreationDate)'
+                         rb'\s*\(([a-zA-Z0-9 ._:,+/-]{1,512})\)\s*', props)
+        if not entry or entry[1] in values:
+            return None
+        values[entry[1]] = entry[2].decode('ascii')
+        props = props[entry.end():]
+    if not values:
+        return None
+    base = pypdf.PdfReader(io.BytesIO(data[:pos]), strict=True)
+    root = base.trailer.get('/Root')
+    if (base.is_encrypted or set(base.trailer) - {'/Size', '/Root', '/Info', '/ID'} or
+            type(root) is not IndirectObject or (root.idnum, root.generation) != (int(match['root']), 0)
+            or base._startxref != int(match['prev']) or not data.startswith(b'xref', base._startxref)
+            or base.trailer.get('/Size') != oid or base.xref_objStm or
+            set(base.xref) - {0, 65535} or base.xref.get(65535) or
+            set(base.xref[0]) != set(range(1, oid))):
+        return None
+    latest = pypdf.PdfReader(io.BytesIO(data), strict=True)
+    if (latest._startxref != int(match['xref']) or latest.xref.get(0) != {**base.xref[0], oid: pos}
+            or latest.trailer['/Info'] != {'/' + k.decode('ascii'): v for k, v in values.items()}):
+        return None
+    return base, list(values.values())
+
+
+def page_links(pdf):
+    # Only the /A edge of a visible, bounded page link may carry a web URI.
+    # An alias from anywhere else still encounters the ordinary action veto.
+    links = {}
+    action_ids = set()
+    for page in pdf.pages:
+        if '/Annots' not in page:
+            continue
+        annots = page['/Annots']
+        if type(annots) is not ArrayObject or len(annots) > 512:
+            os._exit(49)
+        for ref in annots:
+            item = ref.get_object()
+            if (type(item) is not DictionaryObject or type(item.get('/Subtype')) is not NameObject
+                    or item['/Subtype'] != '/Link' or '/A' not in item):
+                continue
+            action = item['/A']
+            if type(action) is not DictionaryObject or action.get('/S') != '/URI':
+                continue
+            if (set(item) - {'/Type', '/Subtype', '/Rect', '/F', '/A', '/P', '/Border', '/BS',
+                             '/C', '/H', '/StructParent', '/NM', '/M', '/Contents'} or
+                    ('/Type' in item and (type(item.get('/Type')) is not NameObject or item['/Type'] != '/Annot')) or
+                    ('/F' in item and (type(item.get('/F')) is not NumberObject or item['/F'] not in (0, 4))) or
+                    ('/P' in item and item.get('/P') != page.indirect_reference) or
+                    type(action.get('/S')) is not NameObject or
+                    set(action) - {'/Type', '/S', '/URI', '/IsMap'} or
+                    ('/IsMap' in action and (type(action.get('/IsMap')) is not BooleanObject
+                                             or action['/IsMap'].value is not False)) or
+                    ('/Type' in action and (type(action.get('/Type')) is not NameObject or action['/Type'] != '/Action'))):
+                os._exit(51)
+            rect = item.get('/Rect')
+            if (type(rect) is not ArrayObject or len(rect) != 4 or
+                    any(type(n) not in (NumberObject, FloatObject) for n in rect)):
+                os._exit(51)
+            x, y, right, top = rect
+            box = page.cropbox
+            if not (box.left <= x < right <= box.right and box.bottom <= y < top <= box.top
+                    and (right - x) * (top - y) <= box.width * box.height / 8):
+                os._exit(51)
+            url = action.get('/URI')
+            if (type(url) is not TextStringObject or not url.isascii() or len(url) > 512
+                    or url.original_bytes != url.encode('ascii') or len(links) >= 64
+                    or ('/Contents' in item and (type(item.get('/Contents')) is not TextStringObject
+                                                or item['/Contents'] != url))):
+                os._exit(51)
+            links[id(item)] = str(url)
+            ref_action = item.get('/A')
+            if isinstance(ref_action, IndirectObject):
+                action_ids.add((ref_action.idnum, ref_action.generation))
+    return links, action_ids
 
 
 def inspect(data):
@@ -253,13 +372,20 @@ def inspect(data):
         os._exit(36)
     # A strict reader can still accept two concatenated PDFs or a second
     # startxref pointing back to an earlier document. Only try the narrow
-    # two-table exception for ordinary mail, then verify every section below.
+    # two-table or metadata exception for ordinary mail and verify all sections.
     multiple = data.count(b'%%EOF') != 1
-    if multiple and (review or data.count(b'%%EOF') != 2 or
-                     not re.search(rb'/Linearized\b', data[:1024])):
+    linear = multiple and re.search(rb'/Linearized\b', data[:1024])
+    if multiple and (review or data.count(b'%%EOF') != 2):
         os._exit(42)
     phase = 37
-    pdf = pypdf.PdfReader(io.BytesIO(data), strict=True)
+    strings = []
+    if multiple and not linear:
+        added = metadata_append(data)
+        if not added:
+            os._exit(42)
+        pdf, strings = added
+    else:
+        pdf = pypdf.PdfReader(io.BytesIO(data), strict=True)
     if pdf.is_encrypted:
         os._exit(43)
     if not multiple and '/Prev' in pdf.trailer:
@@ -275,13 +401,15 @@ def inspect(data):
     if review:
         forbidden.update('/Annots /XObject /Image /Pattern /Shading /Type3 /ActualText /Alt /OPI /Thumb /Metadata'.split())
     stack = [pdf.trailer]
+    if linear and not classic_linearization(data, pdf):
+        os._exit(50)
+    links, action_ids = ({}, set()) if review else page_links(pdf)
     if multiple:
-        if not classic_linearization(data, pdf):
-            os._exit(50)
-        # Also inspect every indirect object, even if unreachable from /Root.
-        stack.extend(IndirectObject(oid, 0, pdf) for oid in pdf.xref[0])
+        # The link validator fully inspected those action dictionaries. Omit
+        # only their synthetic xref roots, never a real reference from the PDF.
+        stack.extend(IndirectObject(oid, 0, pdf) for oid in pdf.xref[0]
+                     if (oid, 0) not in action_ids)
     seen = set()
-    strings = []
     for _ in range(100000):
         if not stack:
             break
@@ -293,6 +421,15 @@ def inspect(data):
                 stack.append(item.get_object())
         elif isinstance(item, dict):
             blocked = forbidden.intersection(item)
+            if multiple and not linear and (item.get('/Type') == '/Sig' or
+                    any(key in item for key in ('/ByteRange', '/Perms', '/AcroForm'))):
+                os._exit(42)
+            if id(item) in links:
+                # /A was validated in full. Retain the target for content and
+                # origin screening and walk every other value as usual.
+                strings.append(links[id(item)])
+                stack.extend(v for k, v in item.items() if k != '/A')
+                continue
             if not review:
                 if '/F' in blocked and annotation_flags(item):
                     if '/A' not in item:
@@ -373,9 +510,8 @@ def inspect(data):
     extra = '\n'.join(strings)
     if len(text) + len(extra) > 160000:
         os._exit(32)
-    output = [text, extra]
-    if review:
-        output.extend((prose_boundaries(text), prose_boundaries(extra)))
+    output = [text, extra, review and prose_boundaries(text), review and prose_boundaries(extra),
+              list(links.values())]
     return json.dumps(output, ensure_ascii=False).encode()
 
 isolate()

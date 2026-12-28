@@ -43,6 +43,8 @@ const codes = new Set([
   'mime-parameters',
   'pdf-linearization',
   'pdf-uri-action',
+  'pdf-link-target',
+  'pdf-link-authentication',
   'pdf-embedded-file',
   'pdf-form-fields',
   'pdf-revisions',

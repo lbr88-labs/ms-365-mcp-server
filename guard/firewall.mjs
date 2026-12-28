@@ -288,14 +288,14 @@ export function createFirewall(
               throw failure('file-screening', ['review-' + decision.reason]);
             stage = 'attachment';
           },
-          revalidate: async () => {
+          revalidate: async (linked) => {
             const after = await get(fieldsForRead);
             if (
               !sameSender(after) ||
               after.id !== messageId ||
               after.changeKey !== before.changeKey ||
               after.parentFolderId !== before.parentFolderId ||
-              (independent &&
+              ((independent || linked) &&
                 (!reviewEnvelope(after, spam) ||
                   JSON.stringify(before.internetMessageHeaders) !==
                     JSON.stringify(after.internetMessageHeaders))) ||
