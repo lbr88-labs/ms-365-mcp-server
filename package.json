@@ -1,7 +1,7 @@
 {
   "name": "@lbr88-labs/ms-365-mcp-server",
   "mcpName": "io.github.lbr88-labs/ms-365-mcp-server",
-  "version": "0.208.3-lbr88.7",
+  "version": "0.208.3-lbr88.8",
   "description": " A Model Context Protocol (MCP) server for interacting with Microsoft 365 and Office services through the Graph API",
   "type": "module",
   "main": "dist/index.js",

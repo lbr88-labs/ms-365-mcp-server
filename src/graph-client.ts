@@ -229,7 +229,14 @@ const KEPT_ODATA_ANNOTATIONS = new Set(['nextLink', 'deltaLink', 'count']);
 // The OData annotations taken out of a response: all but the paging links and the count,
 // at any level. A nested collection keeps its own nextLink, and each list item read with
 // $expand=fields loses its fields@odata.context (#893).
-function isStrippedODataKey(key: string): boolean {
+function isStrippedODataKey(key: string, value: unknown): boolean {
+  // The opt-in guard needs positive proof of a file attachment before reading bytes.
+  if (
+    key === '@odata.type' &&
+    value === '#microsoft.graph.fileAttachment' &&
+    process.env.MS365_MCP_RECEIPT_FILE_TYPE === '1'
+  )
+    return false;
   const at = key.lastIndexOf('@odata.');
   return at !== -1 && !KEPT_ODATA_ANNOTATIONS.has(key.slice(at + '@odata.'.length));
 }
@@ -851,7 +858,7 @@ class GraphClient {
       const removeODataProps = (obj: Record<string, unknown>): void => {
         if (typeof obj === 'object' && obj !== null) {
           Object.keys(obj).forEach((key) => {
-            if (isStrippedODataKey(key)) {
+            if (isStrippedODataKey(key, obj[key])) {
               delete obj[key];
             } else if (typeof obj[key] === 'object') {
               removeODataProps(obj[key] as Record<string, unknown>);
@@ -885,7 +892,7 @@ class GraphClient {
     const removeODataProps = (obj: Record<string, unknown>): void => {
       if (typeof obj === 'object' && obj !== null) {
         Object.keys(obj).forEach((key) => {
-          if (isStrippedODataKey(key)) {
+          if (isStrippedODataKey(key, obj[key])) {
             delete obj[key];
           } else if (typeof obj[key] === 'object') {
             removeODataProps(obj[key] as Record<string, unknown>);

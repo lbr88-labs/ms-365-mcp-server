@@ -1,0 +1,101 @@
+"""One local, isolated PDF inspection. Never write parser diagnostics or text to disk."""
+import codecs
+import ctypes as c
+import io
+import json
+import logging
+import os
+import re
+import resource
+import sys
+
+if sys.platform != 'linux' or not sys.flags.isolated or set(os.environ) - {'LC_CTYPE'}:
+    raise RuntimeError()
+sys.path.insert(0, sys.argv[1])
+import pypdf
+import pypdf.filters
+import pypdf._codecs._codecs
+from pypdf.generic import IndirectObject
+
+if pypdf.__version__ != '7.4.2':
+    raise RuntimeError()
+logging.disable(logging.CRITICAL)
+for codec in ('utf-16-be', 'utf-16-le', 'cp1252', 'latin1', 'mac_roman', 'utf-8', 'ascii'):
+    codecs.lookup(codec)
+
+def isolate():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_CPU, (4, 4))
+    resource.setrlimit(resource.RLIMIT_AS, (256 << 20, 256 << 20))
+    lib = c.CDLL('libseccomp.so.2')
+    lib.seccomp_init.restype = c.c_void_p
+    lib.seccomp_syscall_resolve_name.argtypes = [c.c_char_p]
+    class Comparison(c.Structure):
+        _fields_ = [('arg', c.c_uint), ('op', c.c_int), ('a', c.c_uint64), ('b', c.c_uint64)]
+    ctx = c.c_void_p(lib.seccomp_init(c.c_uint32(0x80000000)))
+    if not ctx:
+        raise RuntimeError()
+    # Anonymous, non-executable allocations only. No file, network or process APIs.
+    for name in ('read', 'write', 'brk', 'mmap', 'munmap', 'mremap', 'exit', 'exit_group'):
+        nr = lib.seccomp_syscall_resolve_name(name.encode())
+        rules = []
+        if name in ('read', 'write'):
+            rules = [Comparison(0, 4, int(name == 'write'), 0)]
+        if name == 'mmap':
+            rules = [Comparison(2, 7, 4, 0), Comparison(3, 7, 32, 32)]
+        if nr < 0 or lib.seccomp_rule_add_array(ctx, 0x7fff0000, nr, len(rules),
+                                               (Comparison * len(rules))(*rules)):
+            raise RuntimeError()
+    if lib.seccomp_load(ctx):
+        raise RuntimeError()
+
+def inspect(data):
+    if not re.match(rb'%PDF-(?:1\.[0-7]|2\.0)[\r\n]', data) or not data.rstrip().endswith(b'%%EOF'):
+        raise ValueError()
+    pdf = pypdf.PdfReader(io.BytesIO(data), strict=True)
+    if pdf.is_encrypted or not 1 <= len(pdf.pages) <= 24 or '/Prev' in pdf.trailer:
+        raise ValueError()
+    forbidden = set('/OpenAction /AA /JS /JavaScript /Launch /EmbeddedFile /EmbeddedFiles /EF /Filespec /RichMedia /XFA /AcroForm /SubmitForm /ImportData /GoToR /GoToE /Sound /Movie /3D /URI /Rendition /FileAttachment /Collection /Encrypt /Action /OCProperties /F /FFilter /FDecodeParms'.split())
+    stack = [pdf.trailer]
+    seen = set()
+    strings = []
+    for _ in range(100000):
+        if not stack:
+            break
+        item = stack.pop()
+        if isinstance(item, IndirectObject):
+            key = (item.idnum, item.generation)
+            if key not in seen:
+                seen.add(key)
+                stack.append(item.get_object())
+        elif isinstance(item, dict):
+            if forbidden.intersection(item) or ('/S' in item and '/A' in item):
+                raise ValueError()
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, str):
+            if item in forbidden:
+                raise ValueError()
+            if not item.startswith('/'):
+                strings.append(item)
+    else:
+        raise ValueError()
+    pages = [page.extract_text() for page in pdf.pages]
+    if any(not page.strip() for page in pages):
+        raise ValueError()
+    text = '\n'.join(pages)
+    extra = '\n'.join(strings)
+    if len(text) + len(extra) > 160000:
+        raise ValueError()
+    return json.dumps([text, extra], ensure_ascii=False).encode()
+
+isolate()
+try:
+    raw = sys.stdin.buffer.read(5242881)
+    if not 0 < len(raw) <= 5242880:
+        os._exit(1)
+    out = inspect(raw)
+    os._exit(0 if os.write(1, out) == len(out) else 1)
+except BaseException:
+    os._exit(1)

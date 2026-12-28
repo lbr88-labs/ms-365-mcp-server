@@ -1,3 +1,4 @@
+import { config, tool } from './receipt.mjs';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { Server } from '@modelcontextprotocol/server';
@@ -11,6 +12,8 @@ import { runReader } from './reader.mjs';
 
 const env = process.env;
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
+const policy =
+  env.GUARD_AI_ENABLED === '1' && env.GUARD_EXCLUDE_TERMS && env.HOME ? config(env.HOME) : null;
 const client = new Client({ name: 'outlook-firewall', version });
 await client.connect(
   new StdioClientTransport({
@@ -18,12 +21,14 @@ await client.connect(
     args: [
       fileURLToPath(new URL('../dist/index.js', import.meta.url)),
       '--org-mode',
+      ...(policy ? ['--blob-output'] : []),
       ...(env.GUARD_SCOPES ? ['--allowed-scopes', env.GUARD_SCOPES] : []),
       '--preset',
       'outlook,onedrive',
     ],
     env: {
       ...Object.fromEntries(Object.entries(env).filter(([k]) => !k.startsWith('GUARD_'))),
+      ...(policy ? { MS365_MCP_BLOB_MAX_BYTES: '5242880', MS365_MCP_RECEIPT_FILE_TYPE: '1' } : {}),
       MS365_MCP_BODY_FORMAT: 'html',
       MS365_MCP_REQUIRE_CONFIRM: 'true',
     },
@@ -34,6 +39,10 @@ const server = new Server({ name: 'outlook-firewall', version }, { capabilities:
 const firewall = createFirewall(
   async (name, args) => {
     const r = await client.callTool({ name, arguments: args });
+    if (policy && name === 'get-mail-attachment-content') {
+      if (r.isError || r.content.length !== 2 || r.content[1].type !== 'resource') throw Error();
+      return r.content[1].resource;
+    }
     if (r.isError || r.content.length !== 1 || r.content[0].type !== 'text') throw Error();
     return JSON.parse(r.content[0].text);
   },
@@ -46,7 +55,8 @@ const firewall = createFirewall(
     env.GUARD_AI_MODEL,
     env.GUARD_AI_PROVIDER,
     env.GUARD_EXCLUDE_TERMS,
-  ])
+  ]),
+  policy
 );
 // Pin the reviewed read surface. New upstream routes require review before exposure.
 const other = new Set(
@@ -55,15 +65,29 @@ const other = new Set(
   )
 );
 const catalog = [];
+let attachmentTool = false;
 let cursor;
 do {
   const p = await client.listTools({ cursor });
   for (const t of p.tools) {
+    if (
+      t.name === 'get-mail-attachment-content' &&
+      t.annotations?.readOnlyHint &&
+      t.inputSchema.properties.messageId &&
+      t.inputSchema.properties.attachmentId
+    )
+      attachmentTool = true;
     if (!t.annotations?.readOnlyHint || !(isMail(t.name) || other.has(t.name))) continue;
     if (isMail(t.name)) {
       delete t.outputSchema;
       const properties = t.inputSchema.properties;
       for (const k of ['expand', 'includeHeaders', 'excludeResponse']) delete properties[k];
+      if (t.name === 'list-mail-attachments') {
+        t.description =
+          'Attachment metadata only (id, size, isInline). Names, file types and contents are withheld. A listing does not establish that a document was retrieved or reviewed.';
+        if (properties.select)
+          properties.select.description = 'Ignored. The firewall always selects id,size,isInline.';
+      }
       if (/messages|^get-mail-message$|^read-mail-text$/.test(t.name)) {
         if (t.name === 'read-mail-text') {
           delete properties.top.maximum;
@@ -87,6 +111,10 @@ do {
   }
   cursor = p.nextCursor;
 } while (cursor);
+if (policy) {
+  if (!attachmentTool) throw Error('Receipt operation unavailable');
+  catalog.push(tool);
+}
 const names = new Set(catalog.map((t) => t.name));
 const reply = (data, error = false) => ({
   content: [{ type: 'text', text: JSON.stringify(data) }],
@@ -97,7 +125,7 @@ server.setRequestHandler('tools/call', async ({ params }) => {
   try {
     const { name, arguments: args = {} } = params;
     if (!names.has(name)) throw Error();
-    if (isMail(name)) return reply(await firewall(name, args));
+    if (isMail(name) || name === tool.name) return reply(await firewall(name, args));
     if (args.expand !== undefined) throw Error();
     return await client.callTool({ name, arguments: args });
   } catch {
