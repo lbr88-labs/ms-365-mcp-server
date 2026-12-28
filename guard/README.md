@@ -61,6 +61,12 @@ The isolated worker preloads the inline-image helper and character codecs before
 
 For `screening-unavailable`, `details` contains only the fixed stage and category, in that order. Distinguish item-specific input, exclusion and revision failures from reader availability. An exclusion is a policy hold. Do not retry exclusions or force a verdict. A transient failure can receive one small targeted diagnostic request after service recovery. Stop repeated failures, save the cursor and report only sanitized categories. Do not log message fields or identifiers.
 
+Search results requesting content, individual messages and PDF reads share the message reader. Metadata-only listings do not classify a message. The isolated worker accepts one JSON object with exactly two distinct fields. Only allow/none and block paired with injection, phishing or unclear are valid. Both the worker and the parent enforce this contract. Invalid responses remain withheld without automatic retries or new cache entries.
+
+Starting with .15, `reader` can report `verdict-shape` for unexpected fields or structure, `verdict-value` for invalid enums, `verdict-conflict` for an impossible decision and reason pair, and `verdict-duplicate` for repeated fields that would otherwise yield an accepted shape and values. Invalid JSON remains `invalid-response`. Older `invalid-verdict` results cannot identify the original defect. A `pdf-policy` denial does not identify a specific document feature or prove malice.
+
+Verify the selected reader with synthetic inputs and the deployed version with an empty-ID PDF request before resuming. For an earlier reader format error, issue at most one targeted request with the same IDs after the fix. For an unclassified screening error recover the saved stage and category first if available. Preserve the discovery cursor. Stop on repeated failures and do not resubmit policy holds. Roll back both the guard and reader together to the prior verified release if verification fails.
+
 Each read that returns `screening-unavailable` emits one JSON line on the firewall's standard error stream. Capture stderr separately from MCP stdout. No configuration change is needed. The guard does not store a diagnostic history. Successful screens, normal risk blocks, warnings and disabled-reader responses do not emit these events.
 
 - `stage` identifies the operation that failed, from preflight and input validation through the reader and final text revalidation.

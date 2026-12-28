@@ -6,6 +6,10 @@ const readerFailures = new Map([
   [22, 'provider'],
   [23, 'timeout'],
   [24, 'invalid-response'],
+  [25, 'verdict-shape'],
+  [26, 'verdict-value'],
+  [27, 'verdict-conflict'],
+  [28, 'verdict-duplicate'],
 ]);
 const categories = new WeakMap();
 // Only internal failures may contribute fixed, non-content attachment diagnostics.
