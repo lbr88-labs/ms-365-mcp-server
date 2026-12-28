@@ -36,6 +36,7 @@ const defaults = new Map([
   ['reader', 'worker'],
   ['text', 'upstream'],
   ['revalidate', 'upstream'],
+  ['receipt', 'withheld'],
 ]);
 const allowed = new Set([
   ...readerFailures.values(),

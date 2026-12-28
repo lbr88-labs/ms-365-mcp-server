@@ -17,6 +17,7 @@ try {
   assert.equal(client.getServerVersion()?.version, version);
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name);
+  if (process.argv.includes('--receipts')) assert.ok(names.includes('stage-purchase-receipt'));
   for (const name of [
     'list-mail-folders',
     'list-mail-child-folders',
@@ -34,7 +35,7 @@ try {
   assert.match(attachments.description, /metadata only/);
   assert.doesNotMatch(attachments.description, /download|converter/i);
   assert.match(attachments.inputSchema.properties.select.description, /Ignored/);
-  assert.ok(tools.every((t) => t.annotations?.readOnlyHint));
+  assert.ok(tools.every((t) => t.annotations?.readOnlyHint || t.name === 'stage-purchase-receipt'));
   for (const name of [
     'send-mail',
     'get-mail-message-mime',
@@ -46,7 +47,7 @@ try {
     const r = await client.callTool({ name, arguments: {} });
     assert.ok(r.isError);
   }
-  console.log('Verified', version, names.length, 'read operations and blocked raw paths');
+  console.log('Verified', version, names.length, 'guarded operations and blocked raw paths');
   if (process.argv.includes('--live')) {
     const call = async (name, args) => {
       const r = await client.callTool({ name, arguments: args });

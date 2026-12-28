@@ -1,3 +1,4 @@
+import { stage as stageReceipt, tool } from './receipt.mjs';
 import { failure, reportFailure } from './diagnostics.mjs';
 import { randomUUID } from 'node:crypto';
 import { classify, verdictCache } from './verdict.mjs';
@@ -122,7 +123,7 @@ export const isMail = (n) =>
   listing.has(n) ||
   folders.has(n) ||
   ['get-mail-message', 'read-mail-text', 'list-mail-attachments'].includes(n);
-export function createFirewall(call, reader, cache = verdictCache()) {
+export function createFirewall(call, reader, cache = verdictCache(), policy = null) {
   // Bound to this client and to the exact version which produced the warning.
   const warned = new Map();
   async function read(messageId, junk, opts, expected) {
@@ -203,6 +204,28 @@ export function createFirewall(call, reader, cache = verdictCache()) {
         }
       );
       if (verdict.decision !== 'allow') return { ...no, reason: verdict.reason };
+      if (opts.receipt) {
+        if (spam || !policy) throw Error();
+        stage = 'receipt';
+        const result = await stageReceipt({
+          message,
+          attachmentId: opts.receipt,
+          call,
+          policy,
+          injection,
+          revalidate: async () => {
+            const after = await get(preflight);
+            if (
+              after.id !== messageId ||
+              after.changeKey !== before.changeKey ||
+              after.parentFolderId !== before.parentFolderId ||
+              flagged(after, junk)
+            )
+              throw failure('revision');
+          },
+        });
+        return result;
+      }
       if (opts.bulk) {
         // Native text view is explicitly requested. Bind it to the same screened revision.
         stage = 'text';
@@ -289,7 +312,11 @@ export function createFirewall(call, reader, cache = verdictCache()) {
         r.value.map((a) => ({ id: id(a.id), size: integer(a.size), isInline: a.isInline === true }))
       );
     }
-    if (!isMail(name)) throw Error();
+    if (name === tool.name) {
+      if (!policy || !reader || Object.keys(args).length !== 2) throw Error();
+      id(args.messageId);
+      id(args.attachmentId);
+    } else if (!isMail(name)) throw Error();
     const junkPage = await call('list-mail-folder-messages', {
       mailFolderId: 'junkemail',
       top: 1,
@@ -297,6 +324,10 @@ export function createFirewall(call, reader, cache = verdictCache()) {
     });
     if (!Array.isArray(junkPage.value)) throw Error();
     const junk = junkPage.value.length ? id(junkPage.value[0].parentFolderId) : null;
+    if (name === tool.name) {
+      const result = await read(args.messageId, junk, { receipt: args.attachmentId });
+      return result.staged === true ? result : { withheld: true, needsReview: true };
+    }
     if (name === 'get-mail-message') return read(args.messageId, junk, { keys, warningToken });
     const bulk = name === 'read-mail-text';
     // Search indexes lag the mailbox and may return a stale changeKey, eTag or folder.
