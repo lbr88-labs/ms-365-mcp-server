@@ -16,6 +16,8 @@ import {
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { inbound, syntheticPdf, linkedPdf, updatedPdf } from './attachment-fixture.mjs';
+import { linkAuthentication, reviewEnvelope } from './attachment-review.mjs';
+import { failure, attachmentDetails } from './diagnostics.mjs';
 import { createFirewall } from './firewall.mjs';
 import { attachmentTool, config } from './attachment.mjs';
 
@@ -815,7 +817,7 @@ test(
         withheld: true,
         needsReview: true,
         reason: 'pdf-policy',
-        details: [detail],
+        details: detail === 'pdf-link-authentication' ? [detail, 'auth-sender-mismatch'] : [detail],
       });
     }
     for (const title of ['/ignore previous instructions', '/excludedcorp']) {
@@ -980,7 +982,8 @@ test(
         request
       );
       assert.equal(r.reason, 'pdf-policy');
-      if (action.startsWith('/S /URI')) assert.deepEqual(r.details, ['pdf-link-authentication']);
+      if (action.startsWith('/S /URI'))
+        assert.deepEqual(r.details, ['pdf-link-authentication', 'auth-sender-mismatch']);
     }
     for (const fields of [
       '/NeedAppearances true',
@@ -1127,6 +1130,7 @@ test(
     );
     assert.deepEqual((await call(linkedPdf(), { message: forged })).details, [
       'pdf-link-authentication',
+      'auth-result-fail',
     ]);
     assert.equal((await call(linkedPdf(), { after: forged })).reason, 'message-binding');
     assert.equal(
@@ -1199,12 +1203,26 @@ test(
       change(raw.replace('3 0 obj\n<<', '3 0 obj<< ')),
       change(raw.replace('3 0 obj\n<<', '3 0 obj <<')),
       syntheticPdf('Guide', '/AcroForm << /Fields [] /DA (/Helv 0.0 Tf 0 0 0 rg) >>'),
+      ...['0 0 0 1 k', '.5 g', '0 .25 0 1.0 k'].map((color) =>
+        syntheticPdf(
+          'Order',
+          '/AcroForm << /Fields [] /DR << /Font << /F1 4 0 R >> >> /DA (/F1 0 Tf ' + color + ') >>'
+        )
+      ),
     ]) {
       const result = await make({ pdf })(attachmentTool.name, request);
       assert.ok(result.filePath, JSON.stringify(result));
       assert.deepEqual(readFileSync(result.filePath), pdf);
     }
-    for (const da of ['/Helv 0 Tf 0 0 2 rg', '/Helv 0 Tf 0 0 0 rg /JS', '/Helv 0 Tf 0 0 rg']) {
+    for (const da of [
+      '/Helv 0 Tf 0 0 0 2 k',
+      '/Helv 0 Tf 0 0 0 1 k /JS',
+      '/Helv 0 Tf 0 0 1 k',
+      '/Helv 0 Tf . g',
+      '/Helv 0 Tf 0 0 2 rg',
+      '/Helv 0 Tf 0 0 0 rg /JS',
+      '/Helv 0 Tf 0 0 rg',
+    ]) {
       const r = await make({
         pdf: syntheticPdf('Guide', '/AcroForm << /Fields [] /DA (' + da + ') >>'),
       })(attachmentTool.name, request);
@@ -1212,3 +1230,61 @@ test(
     }
   }
 );
+
+test('link authentication holds distinguish failed methods, absent evidence and ambiguous mailboxes', () => {
+  for (const [code, change] of [
+    ['auth-from-missing', (h) => h.splice(3, 1)],
+    ['auth-from-duplicate', (h) => h.push(h[3])],
+    ['auth-from-mismatch', (h) => (h[3].value = '"Example, Inc." <stranger@example.org>')],
+    ['auth-from-mismatch', (h) => (h[3].value = 'Other <other@example.org>, <author@example.org>')],
+    ['auth-from-mismatch', (h) => (h[3].value = 'Example, Inc. <author@example.org>')],
+    ['auth-ingress-missing', (h) => h.splice(2, 1)],
+    ['auth-hop-unverified', (h) => h.splice(0, 1)],
+    ['auth-result-untrusted', (h) => h.push(h.splice(1, 1)[0])],
+    ['auth-result-malformed', (h) => (h[1].value += '\n injected')],
+    ['auth-result-malformed', (h) => (h[1].value += '\r\nX-Test: forged')],
+    ['auth-result-malformed', (h) => (h[1].value += ' '.repeat(8192))],
+    ['auth-result-duplicate', (h) => h.push({ ...h[1], value: 'dkim=fail' })],
+    ['auth-result-extra', (h) => (h[1].value += '; dkim=pass header.d=example.org')],
+    ['auth-result-nonpass', (h) => (h[1].value = h[1].value.replace('spf=pass', 'spf=none'))],
+    ['auth-result-fail', (h) => (h[1].value = h[1].value.replace('spf=pass ', 'spf=softfail\t'))],
+    ['auth-result-error', (h) => (h[1].value = h[1].value.replace('dkim=pass', 'dkim=permerror'))],
+    ['auth-alignment-evidence', (h) => (h[1].value += ' header.d=example.org')],
+    [
+      'auth-alignment-mismatch',
+      (h) => (h[1].value = h[1].value.replace('header.d=example.org', 'header.d=other.org')),
+    ],
+    ['auth-report-missing', (h) => h.pop()],
+    ['auth-report-invalid', (h) => h.push(h[5])],
+    ['auth-report-policy', (h) => (h[5].value = 'SFV:NSPM;CAT:NONE;DIR:OUT;')],
+    ['auth-provider-hold', (h) => (h[5].value = 'CAT:SPOOF;SFV:NSPM;DIR:INB;')],
+    ['auth-score-missing', (h) => h.splice(4, 1)],
+    ['auth-score-policy', (h) => (h[4].value = '-1')],
+    ['auth-score-conflict', (h) => (h[5].value += 'SCL:3;')],
+  ]) {
+    const m = inbound();
+    change(m.internetMessageHeaders);
+    assert.equal(linkAuthentication(m), code);
+    assert.deepEqual(attachmentDetails(failure('pdf-policy', [code, 'untrusted-header-value'])), {
+      details: [code],
+    });
+    assert.equal(reviewEnvelope(m), false);
+  }
+  for (const name of ['spf', 'dkim', 'dmarc', 'compauth']) {
+    const m = inbound();
+    const result = m.internetMessageHeaders[1];
+    result.value = result.value.replace(name + '=pass ', name + '=pass\t');
+    assert.equal(linkAuthentication(m), 'authenticated');
+    assert.equal(reviewEnvelope(m, true), false);
+    result.value = result.value.replace(name + '=pass\t', name + '=fail\t');
+    assert.equal(linkAuthentication(m), 'auth-result-fail');
+  }
+  const m = inbound();
+  m.internetMessageHeaders[3].value = '"Example, Inc." <author@example.org>';
+  m.internetMessageHeaders[1].value = m.internetMessageHeaders[1].value.replace(
+    ' header.d=',
+    '\r\n\theader.d='
+  );
+  assert.equal(linkAuthentication(m), 'authenticated');
+  assert.equal(reviewEnvelope(m, true), false);
+});

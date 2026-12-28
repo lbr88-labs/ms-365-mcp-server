@@ -6,7 +6,7 @@ import {
   attachmentDetails,
   screeningDetails,
 } from './diagnostics.mjs';
-import { reviewEnvelope, providerHold } from './attachment-review.mjs';
+import { reviewEnvelope, providerHold, linkAuthentication } from './attachment-review.mjs';
 import { randomUUID } from 'node:crypto';
 import { classify, verdictCache, assessAttachment } from './verdict.mjs';
 import { parseFragment } from 'parse5';
@@ -296,7 +296,9 @@ export function createFirewall(
               after.changeKey !== before.changeKey ||
               after.parentFolderId !== before.parentFolderId ||
               ((independent || linked) &&
-                (!reviewEnvelope(after, spam) ||
+                ((independent
+                  ? !reviewEnvelope(after, spam)
+                  : linkAuthentication(after) !== 'authenticated') ||
                   JSON.stringify(before.internetMessageHeaders) !==
                     JSON.stringify(after.internetMessageHeaders))) ||
               providerHold(after.internetMessageHeaders) ||

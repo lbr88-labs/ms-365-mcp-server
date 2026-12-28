@@ -148,15 +148,15 @@ def empty_form(form):
         return False
     if '/DA' in form:
         appearance = form['/DA']
-        # Only a font selection and optional gray or RGB color. No free-form operators.
+        # Only a font selection and optional gray, RGB or CMYK color. No free-form operators.
         if type(appearance) is not TextStringObject or len(appearance) > 160:
             return False
         parts = appearance.split()
-        if (len(parts) not in (3, 5, 7) or not re.fullmatch(r'/[A-Za-z0-9_-]{1,48}', parts[0])
+        if (len(parts) not in (3, 5, 7, 8) or not re.fullmatch(r'/[A-Za-z0-9_-]{1,48}', parts[0])
                 or not re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{1,4})?', parts[1]) or parts[2] != 'Tf'):
             return False
-        if len(parts) > 3 and (parts[-1] != ('g' if len(parts) == 5 else 'rg') or
-                not all(re.fullmatch(r'(?:0(?:\.[0-9]{1,4})?|1(?:\.0{1,4})?)', n)
+        if len(parts) > 3 and (parts[-1] != {5: 'g', 7: 'rg', 8: 'k'}[len(parts)] or
+                not all(re.fullmatch(r'(?:0|0?\.[0-9]{1,4}|1(?:\.0{1,4})?)', n)
                         for n in parts[3:-1])):
             return False
     if '/DR' in form:
