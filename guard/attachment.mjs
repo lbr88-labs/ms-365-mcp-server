@@ -1,4 +1,4 @@
-import { reviewEnvelope, reviewTextRisk } from './attachment-review.mjs';
+import { linkAuthentication, reviewTextRisk } from './attachment-review.mjs';
 import { failure } from './diagnostics.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -251,7 +251,8 @@ function verifyLinks(links, message, independent) {
   if (!Array.isArray(links) || links.length > 64 || (independent && links.length))
     throw failure('pdf-policy', ['pdf-uri-action']);
   if (!links.length) return;
-  if (!reviewEnvelope(message, false)) throw failure('pdf-policy', ['pdf-link-authentication']);
+  const status = linkAuthentication(message);
+  if (status !== 'authenticated') throw failure('pdf-policy', ['pdf-link-authentication', status]);
   const domain = message.from.emailAddress.address.split('@')[1].toLowerCase();
   for (const target of links) {
     const match =

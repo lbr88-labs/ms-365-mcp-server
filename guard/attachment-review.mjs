@@ -16,10 +16,21 @@ export function providerHold(headers) {
 }
 
 export function reviewEnvelope(message, spam = false) {
+  return envelopeStatus(message, spam, false) === 'authenticated';
+}
+
+export function linkAuthentication(message) {
+  return envelopeStatus(message, false, true);
+}
+
+// Report the first unmet requirement. Only receiver-side, unambiguous method
+// verdicts may be labelled failures. Never include a header value in a result.
+function envelopeStatus(message, spam, linked) {
   const address = message.from?.emailAddress?.address?.toLowerCase();
-  if (!address || address !== message.sender?.emailAddress?.address?.toLowerCase()) return false;
+  if (!address || address !== message.sender?.emailAddress?.address?.toLowerCase())
+    return 'auth-sender-mismatch';
   const domain = /^[^@\s]+@([a-z0-9-]+(?:\.[a-z0-9-]+)+)$/.exec(address)?.[1];
-  if (!domain) return false;
+  if (!domain) return 'auth-sender-format';
   const headers = message.internetMessageHeaders;
   const positions = (name) => headers.flatMap((h, i) => (h.name.toLowerCase() === name ? [i] : []));
   const single = (name) => {
@@ -27,20 +38,24 @@ export function reviewEnvelope(message, spam = false) {
     if (matches.length !== 1) return '';
     const raw = headers[matches[0]].value;
     if (typeof raw !== 'string' || raw.length > 8192) return '';
-    return raw
-      .replace(/\r\n[ \t]+/g, ' ')
-      .trim()
-      .toLowerCase();
+    const unfolded = raw.replace(/\r\n[ \t]+/g, ' ');
+    if (/[\r\n\0]/.test(unfolded)) return '';
+    return unfolded.trim().toLowerCase();
   };
-  if (
-    positions('reply-to').length ||
-    positions('resent-from').length ||
-    positions('from').length !== 1
-  )
-    return false;
+  if (positions('resent-from').length) return 'auth-resent';
+  if (positions('reply-to').length) return 'auth-reply-to';
+  const authors = positions('from');
+  if (!authors.length) return 'auth-from-missing';
+  if (authors.length !== 1) return 'auth-from-duplicate';
   const from = single('from');
-  if (from !== address && !(/^[^<>@,;]*<[^<>]+>$/.test(from) && from.endsWith('<' + address + '>')))
-    return false;
+  // A comma inside one plainly quoted display name is not a mailbox separator.
+  // Never split a list, extract a second address or infer identity from the name.
+  const quoted = linked && /^"[a-z0-9 .&'(),_-]{1,128}"[ \t]+<[^<>]+>$/.test(from);
+  if (
+    from !== address &&
+    !((quoted || /^[^<>@,;]*<[^<>]+>$/.test(from)) && from.endsWith('<' + address + '>'))
+  )
+    return 'auth-from-mismatch';
   // Accept one receiver-side verdict above the first Exchange Online ingress
   // hop. Sender-supplied lookalikes below ingress and duplicates fail closed.
   const ingress = headers.findIndex(
@@ -48,6 +63,7 @@ export function reviewEnvelope(message, spam = false) {
       h.name.toLowerCase() === 'received' &&
       /\bby\s+[a-z0-9-]+(?:\.[a-z0-9-]+)*\.mail\.protection\.outlook\.com\s/i.test(h.value)
   );
+  if (ingress < 0) return 'auth-ingress-missing';
   const hops = positions('received').filter((i) => i < ingress);
   if (
     !hops.length ||
@@ -58,18 +74,47 @@ export function reviewEnvelope(message, spam = false) {
         )
     )
   )
-    return false;
-  const result = single('authentication-results');
+    return 'auth-hop-unverified';
+  const results = positions('authentication-results');
+  if (!results.length) return 'auth-result-missing';
+  if (results.length !== 1) return 'auth-result-duplicate';
+  if (results[0] >= ingress) return 'auth-result-untrusted';
+  const raw = single('authentication-results');
+  if (!raw) return 'auth-result-malformed';
+  // Horizontal tabs can separate tokens. Reject residual line breaks above.
+  const result = linked ? raw.replace(/\t/g, ' ') : raw;
+  const parts = result
+    .split(';')
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (providerHold(headers)) return 'auth-provider-hold';
+  if (parts.some((s) => /^(?:spf|dkim|dmarc|compauth)=(?:fail|softfail)(?:\s|$)/.test(s)))
+    return 'auth-result-fail';
+  if (parts.some((s) => /^(?:spf|dkim|dmarc|compauth)=(?:temperror|permerror)(?:\s|$)/.test(s)))
+    return 'auth-result-error';
+  const methods = ['spf', 'dkim', 'dmarc', 'compauth'];
+  const present = methods.filter((key) => parts.some((s) => s.startsWith(key + '=')));
+  if (present.length !== methods.length) return 'auth-result-incomplete';
+  if (parts.length !== 4) return 'auth-result-extra';
+  const part = (key) => parts.find((s) => s.startsWith(key + '=pass ')) || '';
   if (
-    !result ||
-    ingress < 0 ||
-    positions('authentication-results')[0] >= ingress ||
-    /[\r\n]/.test(result)
+    !methods.every(part) ||
+    /\b(?:fail|softfail|temperror|permerror|quarantine|reject)\b/.test(result)
   )
-    return false;
+    return 'auth-result-nonpass';
+  if (result.split('header.d=').length !== 2 || result.split('header.from=').length !== 2)
+    return 'auth-alignment-evidence';
+  if (
+    !part('dkim').endsWith(' header.d=' + domain) ||
+    !part('dmarc').endsWith(' header.from=' + domain)
+  )
+    return 'auth-alignment-mismatch';
   const report = single('x-forefront-antispam-report');
   const score = single('x-ms-exchange-organization-scl');
-  if (providerHold(headers) || !(spam ? /^[0-6]$/ : /^[0-4]$/).test(score)) return false;
+  if (!positions('x-ms-exchange-organization-scl').length) return 'auth-score-missing';
+  if (!(spam ? /^[0-6]$/ : /^[0-4]$/).test(score)) return 'auth-score-policy';
+  if (!positions('x-forefront-antispam-report').length) return 'auth-report-missing';
+  if (!report) return 'auth-report-invalid';
   const fields = report.split(';').map((s) => s.trim());
   for (const [prefix, allowed] of [
     ['cat:', spam ? ['cat:none', 'cat:spm', 'cat:bulk', 'cat:phsh'] : ['cat:none']],
@@ -77,26 +122,12 @@ export function reviewEnvelope(message, spam = false) {
     ['dir:', ['dir:inb']],
   ]) {
     const entries = fields.filter((s) => s.startsWith(prefix));
-    if (entries.length !== 1 || !allowed.includes(entries[0])) return false;
+    if (entries.length !== 1 || !allowed.includes(entries[0])) return 'auth-report-policy';
   }
   const scores = fields.filter((s) => s.startsWith('scl:'));
-  if (scores.length > 1 || (scores.length && scores[0] !== 'scl:' + score)) return false;
-  const parts = result
-    .split(';')
-    .map((x) => x.trim())
-    .filter(Boolean);
-  if (parts.length !== 4) return false;
-  const part = (key) => parts.find((s) => s.startsWith(key + '=pass ')) || '';
-  if (result.split('header.d=').length !== 2 || result.split('header.from=').length !== 2)
-    return false;
-  if (
-    !part('spf') ||
-    !part('compauth') ||
-    !part('dkim').endsWith(' header.d=' + domain) ||
-    !part('dmarc').endsWith(' header.from=' + domain)
-  )
-    return false;
-  return !/\b(?:fail|softfail|temperror|permerror|quarantine|reject)\b/.test(result);
+  if (scores.length > 1 || (scores.length && scores[0] !== 'scl:' + score))
+    return 'auth-score-conflict';
+  return 'authenticated';
 }
 
 // Local veto before independent assessment. Do not deliver a second channel
