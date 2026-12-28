@@ -2,7 +2,7 @@ import { deflateSync } from 'node:zlib';
 export function syntheticPdf(
   text = 'Invoice 123 Total DKK 123.00',
   extra = '',
-  { cmap = false, inline = false, pageExtra = '', title = '', blank = false } = {}
+  { cmap = false, inline = false, pageExtra = '', title = '', blank = false, objects = [] } = {}
 ) {
   let s = '%PDF-1.4\n';
   const offsets = [];
@@ -31,6 +31,7 @@ export function syntheticPdf(
     ...(cmap ? ['<< /Length ' + map.length + ' >>\nstream\n' + map + 'endstream'] : []),
     ...(blank ? ['<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << >> >>'] : []),
     ...(title ? ['<< /Title (' + title + ') >>'] : []),
+    ...objects,
   ]) {
     offsets.push(s.length);
     s += offsets.length + ' 0 obj\n' + obj + '\nendobj\n';
@@ -73,4 +74,67 @@ export function inbound() {
     { name: 'X-Forefront-Antispam-Report', value: 'SFV:NSPM;CAT:NONE;DIR:INB;' },
   ];
   return { sender: author, from: author, internetMessageHeaders };
+}
+
+// Generated without visiting any URL. The indirect variant gives the action
+// its own object so tests can also exercise secondary references to it.
+export function linkedPdf(
+  target = 'https://www.example.org/support/',
+  {
+    annotation = '',
+    action = '',
+    catalog = '',
+    indirect = false,
+    flags = '/F 4',
+    rect = '10 10 100 30',
+    text = 'Invoice 123',
+  } = {}
+) {
+  const uri = '<< /Type /Action /S /URI /URI (' + target + ') ' + action + ' >>';
+  const item =
+    '<< /Type /Annot /Subtype /Link /Rect [' +
+    rect +
+    '] ' +
+    flags +
+    ' /Border [0 0 0] /A ' +
+    (indirect ? '6 0 R' : uri) +
+    ' ' +
+    annotation +
+    ' >>';
+  return syntheticPdf(text, catalog, {
+    pageExtra: '/Annots [' + (indirect ? '7 0 R' : item) + ']',
+    objects: indirect ? [uri, item] : [],
+  });
+}
+
+export function updatedPdf({
+  base = syntheticPdf(),
+  property = '/Title (Payment summary)',
+  root = 1,
+  oid = 6,
+  extra = '',
+  trailer = '',
+} = {}) {
+  const prev = Number(/startxref\n([0-9]+)/.exec(base.toString('latin1'))[1]);
+  const obj = oid + ' 0 obj\n<< ' + property + ' >>\nendobj\n' + extra;
+  const suffix =
+    obj +
+    'xref\n' +
+    oid +
+    ' 1\n' +
+    String(base.length).padStart(10, '0') +
+    ' 00000 n \ntrailer\n<< /Size ' +
+    (oid + 1) +
+    ' /Root ' +
+    root +
+    ' 0 R /Info ' +
+    oid +
+    ' 0 R /Prev ' +
+    prev +
+    ' ' +
+    trailer +
+    ' >>\nstartxref\n' +
+    (base.length + obj.length) +
+    '\n%%EOF\n';
+  return Buffer.concat([base, Buffer.from(suffix, 'latin1')]);
 }
