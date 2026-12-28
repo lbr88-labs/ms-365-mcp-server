@@ -1,4 +1,4 @@
-import { linkAuthentication, reviewTextRisk } from './attachment-review.mjs';
+import { linkAuthentication, reviewTextRisk, untrustedPosition } from './attachment-review.mjs';
 import { failure } from './diagnostics.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -64,6 +64,13 @@ const parserReasons = new Map([
   [33, 'no-readable-text'],
   [34, 'pdf-parse-failed'],
 ]);
+const formDetails = new Map([
+  [54, 'form-dynamic'],
+  [55, 'form-structure'],
+  [56, 'form-settings'],
+  [57, 'form-appearance'],
+  [58, 'form-resources'],
+]);
 const policyStages = new Map([
   [53, 'pdf-form-fields'],
   [52, 'pdf-embedded-file'],
@@ -94,6 +101,8 @@ function extract(pdf, policy, independent) {
       ['-ISB', worker, policy.parser, ...(independent ? ['review'] : [])],
       { cwd: '/', env: {}, timeout: 6500, killSignal: 'SIGKILL', maxBuffer: 800000 },
       (err, out, stderr) => {
+        if (formDetails.has(err?.code))
+          return reject(failure('pdf-policy', ['pdf-form', formDetails.get(err.code)]));
         if (policyStages.has(err?.code))
           return reject(failure('pdf-policy', [policyStages.get(err.code)]));
         if (parseStages.has(err?.code))
@@ -252,7 +261,12 @@ function verifyLinks(links, message, independent) {
     throw failure('pdf-policy', ['pdf-uri-action']);
   if (!links.length) return;
   const status = linkAuthentication(message);
-  if (status !== 'authenticated') throw failure('pdf-policy', ['pdf-link-authentication', status]);
+  if (status !== 'authenticated') {
+    const details = ['pdf-link-authentication', status];
+    if (status === 'auth-result-untrusted')
+      details.push(untrustedPosition(message.internetMessageHeaders));
+    throw failure('pdf-policy', details);
+  }
   const domain = message.from.emailAddress.address.split('@')[1].toLowerCase();
   for (const target of links) {
     const match =
