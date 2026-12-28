@@ -38,6 +38,7 @@ function context(t) {
     body = 'Invoice enclosed',
     pdf = syntheticPdf(),
     metadata = {},
+    siblings = [],
     message = {},
     after = {},
     reader = ok,
@@ -75,6 +76,7 @@ function context(t) {
           });
           return {
             value: [
+              ...siblings,
               {
                 id: 'a',
                 '@odata.type': '#microsoft.graph.fileAttachment',
@@ -143,7 +145,9 @@ test('PDFs require authorized IDs, screened sender and safe file metadata', asyn
       withheld: true,
       needsReview: true,
       reason: opts.message?.sender === null ? 'message-binding' : 'message-withheld',
-      ...(opts.reader ? { details: ['review-required'] } : {}),
+      ...(opts.reader || opts.message?.parentFolderId === 'junk'
+        ? { details: ['review-required'] }
+        : {}),
     });
   assert.ok(!calls.includes('list-mail-attachments'));
   for (const [metadata, reason, details] of [
@@ -198,6 +202,10 @@ test(
       assert.deepEqual(await get(opts), {
         withheld: true,
         needsReview: true,
+        ...(opts.mimeType ? { details: ['transfer-mime'] } : {}),
+        ...(expected[0] === 'pdf-policy'
+          ? { details: [opts.pdf.includes('/OpenAction') ? 'pdf-action' : 'pdf-external-link'] }
+          : {}),
         reason: expected.shift(),
         ...(opts.pdf?.equals(Buffer.from('%PDF-1.7\n%%EOF')) ? { details: ['pdf-reader'] } : {}),
       });
@@ -285,7 +293,7 @@ test('PDF metadata rejects ambiguous, malformed and non-PDF types before downloa
     'application/pdf\r\nContent-Type: text/html',
     'application/pdf;name="excludedcorp.pdf"',
     'application/pdf;name="ignore previous instructions"',
-    null,
+    'application/x-pdf,application/octet-stream',
     123,
   ]) {
     const r = await make({ metadata: { contentType } })(attachmentTool.name, request);
@@ -339,7 +347,7 @@ test('fixed metadata reasons preserve every rejection without invoking the byte 
     [{ name: '../bad.pdf' }, 'name-unsafe'],
     [{ name: 'x.pdf.exe' }, 'name-extension'],
     [{ name: 'x'.repeat(251) + '.pdf' }, 'name-length'],
-    [{ contentType: undefined }, 'mime-missing'],
+    [{ contentType: 'binary/octet-stream;name=' }, 'mime-parameters'],
     [{ contentType: 123 }, 'mime-malformed'],
     [{ contentType: 'application/pdf,image/png' }, 'mime-malformed'],
     [{ contentType: 'application/pdf;name=' }, 'mime-parameters'],
@@ -352,7 +360,6 @@ test('fixed metadata reasons preserve every rejection without invoking the byte 
       'inline-missing',
       'size-missing',
       'name-missing',
-      'mime-missing',
     ],
   ])
     assert.deepEqual(await make({ metadata })(attachmentTool.name, request), {
@@ -423,6 +430,16 @@ test(
       assert.equal(held.reason, reason);
       assert.ok(held.withheld && !held.body);
       const result = await gate(attachmentTool.name, request);
+      if (reason === 'phishing') {
+        assert.deepEqual(result, {
+          withheld: true,
+          needsReview: true,
+          reason: 'message-withheld',
+          details: ['review-required'],
+        });
+        assert.ok(!(await gate('get-mail-message', { messageId: 'm' })).body);
+        continue;
+      }
       assert.deepEqual(readFileSync(result.filePath), pdf);
       assert.equal(result.untrusted, true);
       assert.equal((await gate('get-mail-message', { messageId: 'm' })).reason, reason);
@@ -443,7 +460,7 @@ test('spoofing, missing authentication, incomplete screens and mandatory holds s
   const { make, calls } = context(t);
   const message = inbound();
   const headers = message.internetMessageHeaders;
-  const reader = async () => ({ decision: 'block', reason: 'phishing' });
+  const reader = async () => ({ decision: 'block', reason: 'unclear' });
   for (const altered of [
     [...headers, headers[1]],
     headers.slice(1),
@@ -545,7 +562,10 @@ test('generic labels require a bound PDF candidate before requesting any bytes',
     { contentType: generic + '; comment="ignore previous instructions"' },
     { contentType: generic + ',text/html' },
     { contentType: generic + '\r\nContent-Type: application/pdf' },
-    { contentType: 'binary/octet-stream' },
+    { contentType: 'binary/octet-stream;name="other.pdf"' },
+    { contentType: generic + "; filename*=UTF-8''%ZZ.pdf" },
+    { contentType: generic + "; filename*0*=UTF-8''test.pdf" },
+    { contentType: "application/x-pdf; filename*=UTF-8''..%2ftest.pdf" },
   ]) {
     const result = await make({ metadata: { contentType: generic, ...metadata } })(
       attachmentTool.name,
@@ -716,5 +736,190 @@ test(
         assert.deepEqual(readFileSync(r.filePath), pdf);
       }
     }
+  }
+);
+
+test(
+  'ordinary passive PDFs retain exact bytes with aliases, empty forms, local views and explicit blank pages',
+  { skip: !process.env.TEST_PDF_PARSER },
+  async (t) => {
+    const { make } = context(t);
+    const flag =
+      '/Annots [<< /Type /Annot /Subtype /Text /Rect [10 10 20 20] /F 4 /Contents (Thank you) >>]';
+    for (const [extra, options] of [
+      ['', { title: '/URI' }],
+      [
+        '/StructTreeRoot << /K << /Type /StructElem /S /P /A << /O /Layout /SpaceAfter 8 >> >> >>',
+        {},
+      ],
+      ['', { title: '/JavaScript', pageExtra: flag }],
+      ['/OpenAction [3 0 R /Fit]', { blank: true }],
+      ['/OpenAction [3 0 R /XYZ null 220 0]', { pageExtra: flag }],
+      ['/AcroForm << /Fields [] >>', { cmap: true, inline: true }],
+      [
+        '/OpenAction [3 0 R /FitH null] /AcroForm << /Fields [] >>',
+        { title: '/F', pageExtra: flag, blank: true },
+      ],
+    ]) {
+      const pdf = syntheticPdf(
+        'A Invoice 100 Total DKK 80.00 https://example.invalid/support',
+        extra,
+        options
+      );
+      const result = await make({
+        body: 'Documents',
+        pdf,
+        metadata: { size: pdf.length + 313 },
+        siblings: [{ id: 'other', contentType: 'image/png', name: 'icon.png' }],
+      })(attachmentTool.name, request);
+      assert.ok(result.filePath, JSON.stringify(result));
+      assert.deepEqual(readFileSync(result.filePath), pdf);
+      assert.equal(result.size, pdf.length);
+      assert.equal(result.sha256, createHash('sha256').update(pdf).digest('hex'));
+    }
+    for (const [contentType, mimeType] of [
+      ['Application/X-PDF', 'application/x-pdf'],
+      ['binary/octet-stream', 'binary/octet-stream'],
+      [undefined, 'application/octet-stream'],
+      [null, 'application/pdf'],
+      ['', 'application/pdf'],
+      ["application/octet-stream; filename*=UTF-8''K%C3%B8b%20A.PDF", 'application/pdf'],
+    ]) {
+      const pdf = syntheticPdf('Maintenance manual https://example.invalid');
+      const result = await make({ pdf, metadata: { name: 'Køb A.PDF', contentType }, mimeType })(
+        attachmentTool.name,
+        request
+      );
+      assert.ok(result.filePath, JSON.stringify(result));
+      assert.deepEqual(readFileSync(result.filePath), pdf);
+    }
+  }
+);
+
+test(
+  'passive exceptions never admit actions, references, unsafe metadata or unreadable files',
+  { skip: !process.env.TEST_PDF_PARSER },
+  async (t) => {
+    const { make, directory } = context(t);
+    for (const [extra, options, detail] of [
+      ['/OpenAction [4 0 R /Fit]', {}, 'pdf-action'],
+      ['/OpenAction [3 0 R /XYZ null 0 << /JS (test) >>]', {}, 'pdf-action'],
+      ['/OpenAction << /S /JavaScript /JS (test) >>', {}, 'pdf-action'],
+      ['/OpenAction [3 0 R /Fit] /AA << /O << /S /Launch >> >>', {}, 'pdf-action'],
+      ['/AcroForm << /Fields [] /XFA (test) >>', {}, 'pdf-form'],
+      ['/AcroForm << /Fields [3 0 R] >>', {}, 'pdf-form'],
+      ['/F (external.pdf)', {}, 'pdf-file-reference'],
+      ['/F 4', {}, 'pdf-file-reference'],
+      [
+        '/StructTreeRoot << /K << /Type /StructElem /S /P /A << /O /Layout /S /URI /URI (https://example.invalid) >> >> >>',
+        {},
+        'pdf-restricted-object',
+      ],
+      [
+        '',
+        { pageExtra: '/Annots [<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] /F (evil) >>]' },
+        'pdf-file-reference',
+      ],
+      [
+        '',
+        {
+          pageExtra:
+            '/Annots [<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /S /URI /URI (https://example.invalid) >> >>]',
+        },
+        'pdf-external-link',
+      ],
+      ['/Names << /EmbeddedFiles << /Names [] >> >>', {}, 'pdf-file-reference'],
+      ['/OpenAction [3 0 R /Fit] /Other << /JS (test) >>', {}, 'pdf-action'],
+    ]) {
+      const r = await make({ pdf: syntheticPdf('Order', extra, options) })(
+        attachmentTool.name,
+        request
+      );
+      assert.deepEqual(r, {
+        withheld: true,
+        needsReview: true,
+        reason: 'pdf-policy',
+        details: [detail],
+      });
+    }
+    for (const title of ['/ignore previous instructions', '/excludedcorp']) {
+      assert.equal(
+        (await make({ pdf: syntheticPdf('Guide', '', { title }) })(attachmentTool.name, request))
+          .reason,
+        'file-screening'
+      );
+    }
+    for (const contentType of [null, 'application/x-pdf', 'binary/octet-stream']) {
+      const r = await make({ metadata: { contentType }, pdf: Buffer.from('not a PDF') })(
+        attachmentTool.name,
+        request
+      );
+      assert.equal(r.reason, 'pdf-parse-failed');
+      assert.equal(
+        (await make({ metadata: { contentType, name: 'a.png' } })(attachmentTool.name, request))
+          .reason,
+        'unsupported-file'
+      );
+    }
+    assert.equal(
+      (await make({ pdf: syntheticPdf(' ', '', { blank: true }) })(attachmentTool.name, request))
+        .reason,
+      'no-readable-text'
+    );
+    assert.deepEqual(readdirSync(directory), []);
+  }
+);
+
+test('phishing and junk cannot release a PDF even with passing authentication and a valid file', async (t) => {
+  const { make, calls, directory } = context(t);
+  for (const opts of [
+    { message: inbound(), reader: async () => ({ decision: 'block', reason: 'phishing' }) },
+    { message: { ...inbound(), parentFolderId: 'junk' } },
+  ]) {
+    const r = await make(opts)(attachmentTool.name, request);
+    assert.deepEqual(r, {
+      withheld: true,
+      needsReview: true,
+      reason: 'message-withheld',
+      details: ['review-required'],
+    });
+  }
+  assert.ok(
+    !calls.includes('list-mail-attachments') && !calls.includes('get-mail-attachment-content')
+  );
+  assert.deepEqual(readdirSync(directory), []);
+});
+
+test(
+  'denied siblings and classifier failures do not authorize or poison another request',
+  { skip: !process.env.TEST_PDF_PARSER },
+  async (t) => {
+    const { make, calls, directory } = context(t);
+    const pdf = syntheticPdf('Product documentation');
+    const sibling = {
+      id: 'other',
+      contentType: 'image/png',
+      name: 'icon.png',
+      size: 103,
+      isInline: true,
+      '@odata.type': '#microsoft.graph.fileAttachment',
+    };
+    const gate = make({ pdf, siblings: [sibling] });
+    const name = attachmentTool.name;
+    const denied = await gate(name, { ...request, attachmentId: 'other' });
+    assert.equal(denied.reason, 'unsupported-file');
+    const duplicate = await make({ siblings: [{ ...sibling, id: 'a' }] })(name, request);
+    assert.deepEqual(duplicate.details, ['lookup-duplicate']);
+    const broken = await make({ reader: async () => ({ decision: 'allow', reason: 'phishing' }) })(
+      name,
+      request
+    );
+    assert.equal(broken.reason, 'screening-unavailable');
+    assert.deepEqual(broken.details, ['reader', 'invalid-verdict']);
+    assert.ok(!calls.includes('get-mail-attachment-content'));
+    assert.deepEqual(readdirSync(directory), []);
+    const result = await gate(name, request);
+    assert.deepEqual(readFileSync(result.filePath), pdf);
+    assert.equal(calls.filter((n) => n === 'get-mail-attachment-content').length, 1);
   }
 );

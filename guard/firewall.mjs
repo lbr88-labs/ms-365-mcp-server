@@ -165,6 +165,8 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
       const base = meta(before);
       const spam = flagged(before, junk);
       if (spam) {
+        if (opts.attachmentId)
+          return { ...no, fileReason: 'message-withheld', details: ['review-required'] };
         const prior = warned.get(opts.warningToken);
         if (
           !prior ||
@@ -226,6 +228,10 @@ export function createFirewall(call, reader, cache = verdictCache(), pdfPolicy =
       if (independent) {
         if (!opts.attachmentId || !['phishing', 'unclear'].includes(verdict.reason))
           return { ...no, reason: verdict.reason };
+        // Mail authentication alone cannot clear suspected phishing. There is
+        // no owner-authenticated attachment review channel on this connection.
+        if (verdict.reason === 'phishing')
+          return { ...no, fileReason: 'message-withheld', details: ['review-required'] };
         // A blocked multi-window read may have short-circuited before later
         // windows were screened. Never treat a partial assessment as complete.
         if (input.length > 48000 || !reviewEnvelope(message))
