@@ -30,12 +30,17 @@ try {
     'list-drives',
   ])
     assert.ok(names.includes(name), name);
+  const attachments = tools.find((t) => t.name === 'list-mail-attachments');
+  assert.match(attachments.description, /metadata only/);
+  assert.doesNotMatch(attachments.description, /download|converter/i);
+  assert.match(attachments.inputSchema.properties.select.description, /Ignored/);
   assert.ok(tools.every((t) => t.annotations?.readOnlyHint));
   for (const name of [
     'send-mail',
     'get-mail-message-mime',
     'get-mail-attachment-content',
     'download-bytes',
+    'download-bytes-to-file',
     'get-download-url',
   ]) {
     const r = await client.callTool({ name, arguments: {} });

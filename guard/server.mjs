@@ -64,6 +64,12 @@ do {
       delete t.outputSchema;
       const properties = t.inputSchema.properties;
       for (const k of ['expand', 'includeHeaders', 'excludeResponse']) delete properties[k];
+      if (t.name === 'list-mail-attachments') {
+        t.description =
+          'Attachment metadata only (id, size, isInline). Names, file types and contents are withheld. A listing does not establish that a document was retrieved or reviewed.';
+        if (properties.select)
+          properties.select.description = 'Ignored. The firewall always selects id,size,isInline.';
+      }
       if (/messages|^get-mail-message$|^read-mail-text$/.test(t.name)) {
         if (t.name === 'read-mail-text') {
           delete properties.top.maximum;

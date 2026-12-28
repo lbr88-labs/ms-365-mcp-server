@@ -8,6 +8,12 @@ The guard inspects a separate copy including HTML source, decoded content and he
 
 Junk and spam markers trigger a warning before model access. Only on explicit user direction may a client return the one-use warningToken on get-mail-message for that same message and version within five minutes on the same connection. Never automatically retry a warning. Without a configured reader, bodies stay withheld. Set GUARD_EXCLUDE_TERMS to comma-separated matching terms to withhold before inference. Exclusions and risk classification are best effort. Direct Graph access, forwarded mail and other applications are outside this boundary.
 
+## Attachment handling
+
+The guarded list-mail-attachments operation requests and returns only id, size and isInline per item. The select parameter cannot change this projection. An allowed message verdict covers the message, not files attached to it. This connection exposes no file download, attachment content, MIME export or temporary download link. Keep document imports pending until an approved source supplies the file. Do not infer the file type, price or warranty from an attachment listing.
+
+Run the offline firewall tests and guard/smoke.mjs against the built release to verify the projection and advertised tools. Use the release and rollback procedure below. No configuration or consent change is required for the catalog correction.
+
 ## Screening diagnostics
 
 Each read that returns `screening-unavailable` emits one JSON line on the firewall's standard error stream. Capture stderr separately from MCP stdout. No configuration change is needed. The guard does not store a diagnostic history. Successful screens, normal risk blocks, warnings and disabled-reader responses do not emit these events.
