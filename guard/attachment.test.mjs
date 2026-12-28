@@ -783,7 +783,7 @@ test(
       ['/OpenAction << /S /JavaScript /JS (test) >>', {}, 'pdf-action'],
       ['/OpenAction [3 0 R /Fit] /AA << /O << /S /Launch >> >>', {}, 'pdf-action'],
       ['/AcroForm << /Fields [] /XFA (test) >>', {}, 'pdf-form'],
-      ['/AcroForm << /Fields [3 0 R] >>', {}, 'pdf-form'],
+      ['/AcroForm << /Fields [3 0 R] >>', {}, 'pdf-form-fields'],
       ['/F (external.pdf)', {}, 'pdf-file-reference'],
       ['/F 4', {}, 'pdf-file-reference'],
       [
@@ -802,9 +802,9 @@ test(
           pageExtra:
             '/Annots [<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /S /URI /URI (https://example.invalid) >> >>]',
         },
-        'pdf-external-link',
+        'pdf-uri-action',
       ],
-      ['/Names << /EmbeddedFiles << /Names [] >> >>', {}, 'pdf-file-reference'],
+      ['/Names << /EmbeddedFiles << /Names [] >> >>', {}, 'pdf-embedded-file'],
       ['/OpenAction [3 0 R /Fit] /Other << /JS (test) >>', {}, 'pdf-action'],
     ]) {
       const r = await make({ pdf: syntheticPdf('Order', extra, options) })(
@@ -897,5 +897,154 @@ test(
     const result = await gate(name, request);
     assert.deepEqual(readFileSync(result.filePath), pdf);
     assert.equal(calls.filter((n) => n === 'get-mail-attachment-content').length, 1);
+  }
+);
+
+test(
+  'ordinary static structures survive inspection byte for byte',
+  { skip: !process.env.TEST_PDF_PARSER },
+  async (t) => {
+    const { make } = context(t);
+    for (const pdf of [
+      readFileSync(new URL('./fixtures/linearized.pdf', import.meta.url)),
+      syntheticPdf('Guide', '/URI << >>'),
+      syntheticPdf(
+        'Guide',
+        '/AcroForm << /Fields [] /NeedAppearances false /SigFlags 0 /CO [] /DR << /Font << /Helv 4 0 R >> >> /DA (/Helv 12 Tf 0 g) >>'
+      ),
+      syntheticPdf('Guide', '', {
+        pageExtra:
+          '/Annots [<< /Subtype /Link /Rect [1 2 3 4] /F 4 /A << /S /GoTo /D [3 0 R /Fit] >> >>]',
+      }),
+    ]) {
+      const result = await make({
+        pdf,
+        metadata: { size: pdf.length + 256, contentType: 'application/octet-stream' },
+        siblings: [{ id: 'other', name: 'image.png' }],
+      })(attachmentTool.name, request);
+      assert.ok(result.filePath, JSON.stringify(result));
+      assert.deepEqual(readFileSync(result.filePath), pdf);
+      assert.equal(result.size, pdf.length);
+      assert.equal(result.sha256, createHash('sha256').update(pdf).digest('hex'));
+    }
+  }
+);
+
+test(
+  'web optimization cannot hide edits, actions or a second file',
+  { skip: !process.env.TEST_PDF_PARSER },
+  async (t) => {
+    const { make, directory } = context(t);
+    const linear = readFileSync(new URL('./fixtures/linearized.pdf', import.meta.url));
+    const alter = (from, to) => {
+      assert.equal(from.length, to.length);
+      assert.ok(linear.includes(from));
+      return Buffer.from(linear.toString('latin1').replace(from, to), 'latin1');
+    };
+    for (const [pdf, code] of [
+      [alter('/L 1226', '/L 1225'), 'pdf-linearization'],
+      [alter('/H [ 549', '/H [ 548'), 'pdf-linearization'],
+      [alter('/O 5', '/O 6'), 'pdf-linearization'],
+      [alter('/T 1068', '/T 1067'), 'pdf-linearization'],
+      [alter('startxref\n0', 'startxref\n1'), 'pdf-linearization'],
+      [alter('               \n', '9 0 obj null   \n'), 'pdf-linearization'],
+      [alter('/S 36', '/JS 0'), 'pdf-action'],
+      [alter('/BaseFont /Helvetica', '/F (remote-file.pdf)'), 'pdf-file-reference'],
+      [Buffer.concat([linear, syntheticPdf()]), 'pdf-revisions'],
+      [Buffer.concat([linear, Buffer.from('startxref\n216\n%%EOF\n')]), 'pdf-revisions'],
+    ]) {
+      const r = await make({ pdf })(attachmentTool.name, request);
+      assert.equal(r.reason, 'pdf-policy', JSON.stringify(r));
+      assert.deepEqual(r.details, [code]);
+    }
+    assert.deepEqual(readdirSync(directory), []);
+  }
+);
+
+test(
+  'active links, nonlocal destinations and interactive form defaults stay held',
+  { skip: !process.env.TEST_PDF_PARSER },
+  async (t) => {
+    const { make, directory } = context(t);
+    for (const action of [
+      '/S /URI /URI (https://example.invalid)',
+      '/S /GoTo /D [4 0 R /Fit]',
+      '/S /GoTo /D [3 0 R /Fit] /Next << /S /Launch >>',
+      '/S /GoToR /F (external.pdf)',
+      '/S /JavaScript /JS (test)',
+    ]) {
+      const pageExtra =
+        '/Annots [<< /Subtype /Link /Rect [1 2 3 4] /F 4 /A << ' + action + ' >> >>]';
+      const r = await make({ pdf: syntheticPdf('Order', '', { pageExtra }) })(
+        attachmentTool.name,
+        request
+      );
+      assert.equal(r.reason, 'pdf-policy');
+      if (action.startsWith('/S /URI')) assert.deepEqual(r.details, ['pdf-uri-action']);
+    }
+    for (const fields of [
+      '/NeedAppearances true',
+      '/NeedAppearances 0',
+      '/SigFlags 1',
+      '/CO [3 0 R]',
+      '/DA (/Helv 12 Tf /JS)',
+      '/DR << /Font << /Helv << /Type /Font /JS (test) >> >> >>',
+      '/DR << /Font << /Helv 3 0 R >> >>',
+      '/XFA (test)',
+      '/AA << >>',
+    ]) {
+      const pdf = syntheticPdf('Order', '/AcroForm << /Fields [] ' + fields + ' >>');
+      assert.equal((await make({ pdf })(attachmentTool.name, request)).reason, 'pdf-policy');
+    }
+    for (const extra of [
+      '/URI << /Base (https://example.invalid) >>',
+      '/URI << /JS (test) >>',
+      '/URI << >> /OpenAction << /S /Launch >>',
+    ]) {
+      assert.equal(
+        (await make({ pdf: syntheticPdf('Order', extra) })(attachmentTool.name, request)).reason,
+        'pdf-policy'
+      );
+    }
+    assert.deepEqual(readdirSync(directory), []);
+  }
+);
+
+test(
+  'independent review limits apply separately to input and combined evidence, never ordinary PDFs',
+  { skip: !process.env.TEST_PDF_PARSER },
+  async (t) => {
+    const { make, calls } = context(t);
+    const reader = async () => ({ decision: 'block', reason: 'phishing' });
+    const message = inbound();
+    let reviews = 0;
+    const reviewer = async () => {
+      reviews++;
+      return ok();
+    };
+    const invoke = (opts) =>
+      make({ reader, reviewer, message, ...opts })(attachmentTool.name, request);
+    const large = 'X'.repeat(48100);
+    const overMessage = await invoke({ body: large });
+    assert.equal(overMessage.reason, 'message-withheld');
+    assert.deepEqual(overMessage.details, ['review-limit']);
+    assert.ok(!calls.includes('get-mail-attachment-content'));
+    const overPair = await invoke({
+      body: 'Y'.repeat(28000),
+      pdf: syntheticPdf('Z'.repeat(21000)),
+    });
+    assert.equal(overPair.reason, 'file-screening');
+    assert.deepEqual(overPair.details, ['review-limit']);
+    assert.equal(reviews, 0);
+    const ordinary = await invoke({
+      body: large,
+      reader: ok,
+      message: { internetMessageHeaders: [{ name: 'Received', value: 'internal' }] },
+    });
+    assert.ok(ordinary.filePath);
+    assert.equal(reviews, 0);
+    const short = await invoke({ body: 'Document attached.' });
+    assert.ok(short.filePath);
+    assert.equal(reviews, 1);
   }
 );

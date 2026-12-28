@@ -65,6 +65,10 @@ const parserReasons = new Map([
   [34, 'pdf-parse-failed'],
 ]);
 const policyStages = new Map([
+  [53, 'pdf-form-fields'],
+  [52, 'pdf-embedded-file'],
+  [51, 'pdf-uri-action'],
+  [50, 'pdf-linearization'],
   [42, 'pdf-revisions'],
   [43, 'pdf-encrypted'],
   [44, 'pdf-external-link'],

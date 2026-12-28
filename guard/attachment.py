@@ -18,7 +18,8 @@ import pypdf.filters
 import pypdf.generic._image_inline
 import pypdf._codecs._codecs
 from pypdf.generic import (IndirectObject, NameObject, DictionaryObject,
-                           NumberObject, FloatObject, NullObject, ArrayObject)
+                           NumberObject, FloatObject, NullObject, ArrayObject,
+                           BooleanObject, TextStringObject, StreamObject, read_object)
 
 if pypdf.__version__ != '7.4.2':
     raise RuntimeError()
@@ -114,7 +115,7 @@ def annotation_flags(item):
             isinstance(rect, ArrayObject) and len(rect) == 4 and
             all(isinstance(n, (NumberObject, FloatObject)) for n in rect) and
             isinstance(flags, NumberObject) and 0 <= flags <= 1023 and
-            not any(key in item for key in ('/S', '/A', '/AA', '/Next', '/FS', '/EF')))
+            not any(key in item for key in ('/S', '/AA', '/Next', '/FS', '/EF')))
 
 def layout_attributes(item):
     # In tagged documents /S is a structural role and /A can be a set of
@@ -133,8 +134,116 @@ def layout_attributes(item):
                for k, v in attrs.items() if k != '/O')
 
 def empty_form(form):
-    return (type(form) is DictionaryObject and set(form) == {'/Fields'} and
-            isinstance(form.get('/Fields'), ArrayObject) and len(form['/Fields']) == 0)
+    # No interactive fields, signatures, generated appearances or scripts.
+    if (type(form) is not DictionaryObject or '/Fields' not in form or
+            set(form) - {'/Fields', '/CO', '/NeedAppearances', '/SigFlags', '/DA', '/DR'}):
+        return False
+    for key in ('/Fields', '/CO'):
+        if key in form and (type(form[key]) is not ArrayObject or len(form[key])):
+            return False
+    if '/NeedAppearances' in form and (type(form['/NeedAppearances']) is not BooleanObject
+                                       or form['/NeedAppearances'].value is not False):
+        return False
+    if '/SigFlags' in form and (type(form['/SigFlags']) is not NumberObject or form['/SigFlags'] != 0):
+        return False
+    if '/DA' in form and (type(form['/DA']) is not TextStringObject or not re.fullmatch(
+            r' */[A-Za-z0-9_-]{1,48} +[0-9]{1,3} +Tf(?: +0 +g)? *', form['/DA'])):
+        return False
+    if '/DR' in form:
+        defaults = form['/DR']
+        if type(defaults) is not DictionaryObject or set(defaults) - {'/Font'}:
+            return False
+        if '/Font' in defaults:
+            fonts = defaults['/Font']
+            if type(fonts) is not DictionaryObject or len(fonts) > 32:
+                return False
+            for key in fonts:
+                font = fonts[key]
+                if (type(font) is not DictionaryObject or type(font.get('/Type')) is not NameObject
+                        or font['/Type'] != '/Font'):
+                    return False
+    return True
+
+
+def classic_linearization(data, pdf):
+    # A web-optimized single document has a forward /Prev, an early dummy
+    # startxref and disjoint object ranges. Verify the complete physical layout
+    # against the strict reader. Do not treat an arbitrary /Linearized flag as proof.
+    first = pdf._startxref
+    main = pdf.trailer.get('/Prev')
+    size = pdf.trailer.get('/Size')
+    if not (type(main) is NumberObject and type(size) is NumberObject and
+            0 < first < main < len(data) and 3 <= size <= 10000 and
+            not pdf.xref_objStm and set(pdf.xref) == {0, 65535} and not pdf.xref[65535] and
+            data.count(b'%PDF-') == 1 and data.count(b'startxref') == 2):
+        return False
+    offsets = pdf.xref[0]
+    if set(offsets) != set(range(1, size)) or len(set(offsets.values())) != size - 1:
+        return False
+    ids = sorted(offsets, key=offsets.get)
+    split = ids[0]
+    if not (1 < split < size and ids == list(range(split, size)) + list(range(1, split)) and
+            offsets[split] < first < offsets[ids[1]] and
+            offsets[ids[-1]] < main and re.fullmatch(
+                rb'%PDF-[0-9]\.[0-9]\r?\n(?:%[^\r\n]*\r?\n)?', data[:offsets[split]])):
+        return False
+    info = pdf.get_object(split)
+    if (type(info) is not DictionaryObject or
+            set(info) != {'/Linearized', '/L', '/H', '/O', '/E', '/N', '/T'} or
+            any(type(info.get(k)) is not NumberObject for k in info if k != '/H') or
+            info['/Linearized'] != 1 or info['/L'] != len(data) or
+            info['/N'] != len(pdf.pages) or info['/O'] != pdf.pages[0].indirect_reference.idnum or
+            info['/E'] != offsets[1] or not first < info['/E'] < main):
+        return False
+    hints = info.get('/H')
+    if (type(hints) is not ArrayObject or len(hints) != 2 or
+            not all(type(n) is NumberObject and n > 0 for n in hints) or
+            info['/O'] <= split or hints[0] != offsets[info['/O'] - 1] or
+            hints[0] + hints[1] != offsets[info['/O']]):
+        return False
+    stream = io.BytesIO(data)
+    for start, end, lo, hi, pointer in ((first, offsets[ids[1]], split, size, 0),
+                                         (main, len(data), 0, split, first)):
+        stream.seek(start)
+        if stream.readline().strip() != b'xref' or stream.readline().split() != [
+                str(lo).encode(), str(hi - lo).encode()]:
+            return False
+        if not lo and info['/T'] != stream.tell() - 1:
+            return False
+        for oid in range(lo, hi):
+            entry = b'0000000000 65535 f' if not oid else b'%010d 00000 n' % offsets[oid]
+            if stream.readline().rstrip() != entry:
+                return False
+        prefix = re.compile(rb'trailer\s+').match(data, stream.tell())
+        if not prefix:
+            return False
+        stream.seek(prefix.end())
+        trailer = read_object(stream, pdf)
+        keys = {'/Size', '/ID', '/Root', '/Info', '/Prev'} if lo else {'/Size', '/ID'}
+        if (type(trailer) is not DictionaryObject or set(trailer) - keys or
+                type(trailer.get('/Size')) is not NumberObject or
+                trailer.get('/Size') != hi or (lo and (trailer.get('/Prev') != main or
+                trailer.get('/Root') != pdf.trailer.get('/Root'))) or
+                not re.fullmatch(rb'\s+startxref\s+' + str(pointer).encode() + rb'\s+%%EOF\s*',
+                                 data[stream.tell():end])):
+            return False
+        if '/ID' in trailer and (type(trailer.get('/ID')) is not ArrayObject or
+                                len(trailer['/ID']) != 2 or any(not isinstance(v, (str, bytes))
+                                or isinstance(v, NameObject) for v in trailer['/ID'])):
+            return False
+    # Reject gaps containing extra objects, shadow versions or trailing data.
+    for i, oid in enumerate(ids):
+        end = first if not i else offsets[ids[i + 1]] if i + 1 < len(ids) else main
+        stream.seek(offsets[oid])
+        if stream.readline().split() != [str(oid).encode(), b'0', b'obj']:
+            return False
+        obj = read_object(stream, pdf)
+        if (not re.fullmatch(rb'\s+endobj\s+', data[stream.tell():end]) or
+                (isinstance(obj, dict) and obj.get('/Type') in ('/ObjStm', '/XRef')) or
+                (offsets[oid] == hints[0] and not isinstance(obj, StreamObject))):
+            return False
+    return True
+
 
 def inspect(data):
     global phase
@@ -143,14 +252,17 @@ def inspect(data):
     if not data.rstrip().endswith(b'%%EOF'):
         os._exit(36)
     # A strict reader can still accept two concatenated PDFs or a second
-    # startxref pointing back to an earlier document. Reject extra end markers.
-    if data.count(b'%%EOF') != 1:
+    # startxref pointing back to an earlier document. Only try the narrow
+    # two-table exception for ordinary mail, then verify every section below.
+    multiple = data.count(b'%%EOF') != 1
+    if multiple and (review or data.count(b'%%EOF') != 2 or
+                     not re.search(rb'/Linearized\b', data[:1024])):
         os._exit(42)
     phase = 37
     pdf = pypdf.PdfReader(io.BytesIO(data), strict=True)
     if pdf.is_encrypted:
         os._exit(43)
-    if '/Prev' in pdf.trailer:
+    if not multiple and '/Prev' in pdf.trailer:
         os._exit(42)
     phase = 38
     if not 1 <= len(pdf.pages) <= 24:
@@ -163,6 +275,11 @@ def inspect(data):
     if review:
         forbidden.update('/Annots /XObject /Image /Pattern /Shading /Type3 /ActualText /Alt /OPI /Thumb /Metadata'.split())
     stack = [pdf.trailer]
+    if multiple:
+        if not classic_linearization(data, pdf):
+            os._exit(50)
+        # Also inspect every indirect object, even if unreachable from /Root.
+        stack.extend(IndirectObject(oid, 0, pdf) for oid in pdf.xref[0])
     seen = set()
     strings = []
     for _ in range(100000):
@@ -178,18 +295,40 @@ def inspect(data):
             blocked = forbidden.intersection(item)
             if not review:
                 if '/F' in blocked and annotation_flags(item):
-                    blocked.remove('/F')
+                    if '/A' not in item:
+                        blocked.remove('/F')
+                    elif item['/Subtype'] == '/Link' and '/Dest' not in item and '/PA' not in item:
+                        action = item['/A']
+                        if type(action) is DictionaryObject and type(action.get('/S')) is NameObject:
+                            if action['/S'] == '/URI':
+                                os._exit(51)
+                            if (set(action) == {'/S', '/D'} and action['/S'] == '/GoTo'
+                                    and local_view(action['/D'], page_refs)):
+                                blocked.remove('/F')
+                    if '/F' in blocked:
+                        os._exit(45)
                 if item is catalog:
+                    if '/URI' in blocked and type(item['/URI']) is DictionaryObject and not item['/URI']:
+                        blocked.remove('/URI')
                     if '/OpenAction' in blocked and local_view(item['/OpenAction'], page_refs):
                         blocked.remove('/OpenAction')
                     if '/AcroForm' in blocked and empty_form(item['/AcroForm']):
                         blocked.remove('/AcroForm')
             if blocked or ('/S' in item and '/A' in item and (review or not layout_attributes(item))):
                 if '/URI' in blocked:
+                    if item.get('/S') == '/URI':
+                        os._exit(51)
                     os._exit(44)
+                if blocked.intersection(('/EmbeddedFile', '/EmbeddedFiles', '/EF', '/FileAttachment')):
+                    os._exit(52)
+                if '/AcroForm' in blocked and item is catalog:
+                    form = item['/AcroForm']
+                    if type(form) is DictionaryObject and '/Fields' in form and isinstance(
+                            form['/Fields'], ArrayObject) and form['/Fields']:
+                        os._exit(53)
                 if blocked.intersection(('/JS', '/JavaScript', '/OpenAction', '/AA', '/Launch', '/Action')):
                     os._exit(45)
-                if blocked.intersection(('/EmbeddedFile', '/Filespec', '/EmbeddedFiles', '/EF', '/F', '/FileAttachment')):
+                if blocked.intersection(('/Filespec', '/F')):
                     os._exit(46)
                 if blocked.intersection(('/AcroForm', '/XFA', '/SubmitForm', '/ImportData')):
                     os._exit(47)
